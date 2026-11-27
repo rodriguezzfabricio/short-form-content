@@ -21,6 +21,7 @@ from curl_cffi import requests
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 
 from .core import IMPERSONATIONS
+from .manifest import RunManifest
 
 REDIRECTS = {301, 302, 303, 307, 308}
 SENSITIVE_HEADERS = {"authorization", "x-goog-api-key", "cookie", "proxy-authorization"}
@@ -133,6 +134,7 @@ class Network:
         self.rung_failures = Counter()
         self.broken_rungs = {}
         self.apify_remaining = Decimal(0)
+        self.manifest = RunManifest()
 
     @contextmanager
     def rung(self, platform, lane):
@@ -160,22 +162,27 @@ class Network:
             self.apify_remaining -= amount
             return str(amount)
 
-    def request(self, url, headers, data, timeout, max_bytes, *, impersonate=None):
+    def request(self, url, headers, data, timeout, max_bytes, *, lane, impersonate=None):
         profile = impersonate or self.random.choice(self.profiles)
         deadline = time.monotonic() + timeout
+        original = url
         for hop in range(11):
             parsed = urlsplit(url)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
                 raise FetchError("Expected an HTTP(S) URL without URL credentials")
             body = bytearray()
+            received = 0
 
             def receive(chunk):
+                nonlocal received
+                received += len(chunk)
                 body.extend(chunk[:max_bytes + 1 - len(body)])
                 return CURL_WRITEFUNC_ERROR if len(body) > max_bytes else len(chunk)
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise requests.exceptions.Timeout("Redirect deadline exceeded")
+            started = time.monotonic()
             try:
                 response = requests.request(
                     "GET" if data is None else "POST", url, headers=headers, data=data,
@@ -184,9 +191,17 @@ class Network:
                 )
             except requests.exceptions.RequestException as exc:
                 if len(body) <= max_bytes or exc.response is None:
+                    code = exc.response.status_code if exc.response is not None else None
+                    self.manifest.http(lane, code, transport_class(exc), time.monotonic() - started, received)
                     raise
                 response = exc.response
             code = response.status_code
+            block = http_class(code, response.url, headers=response.headers, body=bytes(body[:65536]),
+                               redirected=response.url != original,
+                               authenticated=any(key.casefold() in SENSITIVE_HEADERS for key in headers))
+            if 200 <= code < 400 and block == BlockClass.TRANSIENT:
+                block = None
+            self.manifest.http(lane, code, block, time.monotonic() - started, received)
             location = response.headers.get("Location")
             if code in REDIRECTS and location and (data is None or code in {301, 302, 303}):
                 if hop == 10:
@@ -253,6 +268,8 @@ class Network:
         key = self.pacing_key(service)
         platform = key[0]
         until = time.monotonic() + max(delay, wait)
+        if block_class == BlockClass.RATE_LIMITED:
+            self.manifest.rate_limit(max(delay, wait), wait > self.wait_ceiling)
         with self.state_lock:
             bucket = self.buckets.setdefault(key, Bucket())
             bucket.ready = max(bucket.ready, until)
@@ -275,13 +292,16 @@ class Network:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             data = urlencode(form).encode()
         attempts = self.attempts() if data is None else 1
+        _, lane, _ = self.pacing_key(service)
         for attempt in range(attempts):
             self.pace(service)
+            if self.active_rung.get() is None or lane in {"youtube_api", "reddit_oauth"}:
+                self.manifest.attempt(lane)
             try:
                 profile = "chrome" if service == "pullpush" and "chrome" in self.profiles else None
                 with self.slot:
                     body, response = self.request(url, headers, data, timeout or self.settings["http_timeout"],
-                                                  max_bytes, impersonate=profile)
+                                                  max_bytes, lane=lane, impersonate=profile)
             except (requests.exceptions.RequestException, OSError) as exc:
                 self.outcome(service, False)
                 if attempt + 1 < attempts and self.backoff(service, attempt):

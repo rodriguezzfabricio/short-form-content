@@ -1,5 +1,6 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -83,3 +84,17 @@ class TransportTest(unittest.TestCase):
                 self.assertTrue(final.endswith('/headers'))
                 self.assertNotIn('authorization', redirected)
                 self.assertNotIn('x-goog-api-key', redirected)
+
+    def test_manifest_contains_counts_and_no_credentials(self):
+        headers = {'Authorization': 'fixture-token'}
+        body, _, _ = self.network.get(self.base + '/redirect', 'fetch', headers=headers)
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.network.manifest.write(directory, 'fetch')
+            data = json.loads(path.read_text())
+            self.assertNotIn('fixture-token', path.read_text())
+        self.assertEqual(data['attempts_by_lane'], {'fetch': 1})
+        self.assertEqual(data['http_attempts_by_lane'], {'fetch': 2})
+        self.assertEqual(data['http_statuses'], {'200': 1, '302': 1})
+        self.assertEqual(data['http_classes'], {'2xx': 1, '3xx': 1})
+        self.assertEqual(data['http_body_bytes'], len(body))
+        self.assertGreaterEqual(data['http_latency_ms']['p95'], data['http_latency_ms']['p50'])

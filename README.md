@@ -193,3 +193,8 @@ adapt their intervals to outcomes. A Retry-After at or below
 `net.retry_wait_ceiling_seconds` delays that platform. A longer window defers
 its remaining work while other platforms continue. Whisper and media analysis
 run one item at a time.
+
+Network commands write a JSON manifest under `runs/` and print its path on
+stderr. The manifest includes lane attempts, curl HTTP status and block-class
+counts, response-body bytes, HTTP latency percentiles, and rate-limit wait
+percentiles. HTTP measurements cover curl transfers, including redirects.

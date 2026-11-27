@@ -22,6 +22,7 @@ def config(path=None):
     settings["net"].setdefault("attempt_budgets", {})
     settings["net"].setdefault("proxy_id", "")
     settings["net"].setdefault("concurrency", 4)
+    settings["net"].setdefault("runs_dir", "runs")
     settings["browser"].setdefault("profile_dir", "")
     settings["auth"].setdefault("cookie_jars", {})
     settings["auth"].setdefault("cookie_max_age_days", 30)
@@ -55,6 +56,7 @@ def config(path=None):
             settings["auth"][key] = str((override.parent / Path(settings["auth"][key]).expanduser()).resolve())
     settings["auth"]["cookie_jars"] = validated_cookie_jars(settings["auth"], override.parent)
     settings["database"] = ROOT / Path(settings["database"]).expanduser()
+    settings["net"]["runs_dir"] = ROOT / Path(settings["net"]["runs_dir"]).expanduser()
     settings["media"]["retained_dir"] = ROOT / Path(settings["media"]["retained_dir"]).expanduser()
     return settings
 

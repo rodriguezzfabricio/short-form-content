@@ -102,6 +102,7 @@ def try_rung(record, rung, item, settings, network, *, won=False):
     if rung.name == "apify":
         budget = min(1, budget)
     for _ in range(budget):
+        network.manifest.attempt(rung.name)
         track = not (won or rung.breadcrumb)
         if not track:
             record["attempt"] = (record["attempt"] or 0) + 1

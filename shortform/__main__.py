@@ -127,6 +127,7 @@ def collect_failed_features(record, args):
 
 def main():
     args = arguments()
+    network = None
     try:
         settings = config(args.config)
         if args.command == "query":
@@ -157,6 +158,12 @@ def main():
     except (FetchError, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
         print(f"sf: {diagnostic(exc)}", file=sys.stderr)
         return 2
+    finally:
+        if network is not None:
+            try:
+                network.manifest.write(settings["net"]["runs_dir"], args.command)
+            except OSError as exc:
+                print(f"sf: could not save run manifest ({diagnostic(exc)})", file=sys.stderr)
 
 
 if __name__ == "__main__":
