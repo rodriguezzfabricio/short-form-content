@@ -59,7 +59,7 @@ def local_sources(item, settings, browser):
         pages.append(Rung(f"playwright-{item.platform}", partial(public_page, browser=True)))
     if item.platform == "instagram" and auth["instagram_username"] and auth["instagram_session"]:
         pages.insert(0, Rung("instaloader", instaloader))
-    if item.platform != "reddit" and auth["cookie_jar"]:
+    if item.platform in auth["cookie_jars"]:
         pages.insert(0, Rung("cookie-jar", partial(yt_dlp, cookies=True)))
     if settings["net"]["proxy_id"]:
         pages.append(Rung("proxy", proxy_unconfigured, 0))

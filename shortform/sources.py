@@ -72,8 +72,8 @@ def yt_args(settings, platform, *, cookies=False, retries=1):
         "--retry-sleep", "extractor:exp=2:10",
         "--sleep-requests", str(settings["rate_seconds"][platform]),
     ]
-    if cookies and auth["cookie_jar"]:
-        args.extend(["--cookies", auth["cookie_jar"]])
+    if cookies and (jar := auth["cookie_jars"].get(platform)):
+        args.extend(["--cookies", jar])
     return args
 
 
@@ -188,8 +188,8 @@ def instaloader(item, settings, network):
     command = [settings["bin"]["instaloader_python"], "-m", "shortform.instagram", item.item_id]
     if auth["instagram_username"] and auth["instagram_session"]:
         command.extend(["--username", auth["instagram_username"], "--session", auth["instagram_session"]])
-    if auth["cookie_jar"]:
-        command.extend(["--cookies", auth["cookie_jar"]])
+    if jar := auth["cookie_jars"].get("instagram"):
+        command.extend(["--cookies", jar])
     raw = subprocess_json(command, settings, network, "instagram", source="Instaloader")
     return Result(normalized(**raw["fields"]), media(raw.get("video_url")), media(raw.get("video_url")))
 

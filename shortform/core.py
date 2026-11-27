@@ -4,11 +4,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 import math
 import re
+import stat
+import sys
+import time
 import tomllib
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 IMPERSONATIONS = ("chrome", "safari", "firefox")
+COOKIE_PLATFORMS = ("youtube", "tiktok", "instagram")
 
 
 def config(path=None):
@@ -18,6 +22,8 @@ def config(path=None):
     settings["net"].setdefault("attempt_budgets", {})
     settings["net"].setdefault("proxy_id", "")
     settings["browser"].setdefault("profile_dir", "")
+    settings["auth"].setdefault("cookie_jars", {})
+    settings["auth"].setdefault("cookie_max_age_days", 30)
     settings["rate_seconds"].setdefault("pullpush", 4.5)
     for key, default in {"reddit_client_id": "", "reddit_client_secret": "", "reddit_refresh_token": "",
                          "reddit_grant": "client_credentials", "reddit_session": "reddit.session"}.items():
@@ -37,12 +43,45 @@ def config(path=None):
             (override.parent / Path(settings["browser"]["profile_dir"]).expanduser()).resolve())
     for key, value in settings["bin"].items():
         settings["bin"][key] = str(Path(value).expanduser())
-    for key in ("cookie_jar", "instagram_session", "reddit_session"):
+    for key in ("instagram_session", "reddit_session"):
         if settings["auth"][key]:
             settings["auth"][key] = str((override.parent / Path(settings["auth"][key]).expanduser()).resolve())
+    settings["auth"]["cookie_jars"] = validated_cookie_jars(settings["auth"], override.parent)
     settings["database"] = ROOT / Path(settings["database"]).expanduser()
     settings["media"]["retained_dir"] = ROOT / Path(settings["media"]["retained_dir"]).expanduser()
     return settings
+
+
+def validated_cookie_jars(auth, directory):
+    jars = auth["cookie_jars"]
+    max_age = auth["cookie_max_age_days"]
+    if not isinstance(jars, dict) or any(name not in COOKIE_PLATFORMS for name in jars):
+        raise ValueError("auth.cookie_jars supports youtube, tiktok, and instagram")
+    if type(max_age) is not int or max_age < 1:
+        raise ValueError("auth.cookie_max_age_days must be a positive integer")
+    if auth.get("cookie_jar"):
+        print("sf: set auth.cookie_jars per platform to use cookies", file=sys.stderr)
+    valid = {}
+    for platform, value in jars.items():
+        if not value:
+            continue
+        path = (directory / Path(value).expanduser()).resolve()
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("expected a regular file")
+            path.chmod(0o600)
+            if any(path.samefile(other) for other in valid.values()):
+                raise ValueError("Each platform must use a separate cookie jar")
+            with path.open("rb") as stream:
+                if stream.readline(128).strip() not in {b"# Netscape HTTP Cookie File", b"# HTTP Cookie File"}:
+                    raise OSError("expected a Netscape-format cookie file")
+            if time.time() - info.st_mtime > max_age * 86400:
+                print(f"sf: {platform} cookie jar is older than {max_age} days", file=sys.stderr)
+            valid[platform] = str(path)
+        except OSError as exc:
+            print(f"sf: {platform} cookie jar unavailable ({exc.strerror or exc})", file=sys.stderr)
+    return valid
 
 
 def merge(target, overrides):

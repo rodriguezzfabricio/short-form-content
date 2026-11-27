@@ -30,7 +30,6 @@
    [auth]
    youtube_api_key = ""
    reddit_access_token = ""
-   cookie_jar = ""
    instagram_username = ""
    instagram_session = ""
    ```
@@ -60,13 +59,13 @@ A TXT file takes one URL per line. Blank lines and lines starting with `#` are i
 | Instagram | yt-dlp, then Instaloader for missing Reel fields or failed extraction, then optionally rendered-page metadata. ffprobe supplies duration if metadata has a usable media stream without duration. |
 | Reddit | Public permalink `/.json`, then yt-dlp, then optionally the rendered post page, then Reddit's public oEmbed. oEmbed exposes a verified permalink, title, author, and subreddit. |
 
-After local extractors and optional official YouTube enrichment fail to produce a record, the pipeline can run the configured Apify actor if `APIFY_TOKEN` exists. Actor inputs are in `config.toml`. Requests target one item. A POST is submitted once to avoid paying for duplicate actor runs. Free use depends on the Apify account's available credit. Actor responses are matched to the requested permalink or ID.
+After local extractors and optional official YouTube enrichment fail to produce a record, the pipeline can run the configured Apify actor with `APIFY_TOKEN` and `--apify-max-usd`. Actor inputs are in `config.toml`. Requests target one item. A POST is submitted once to avoid paying for duplicate actor runs. Free use depends on the Apify account's available credit. Actor responses are matched to the requested permalink or ID.
 
 The extractor uses sequential requests and per-service minimum intervals. Reddit uses six seconds between requests in an invocation, including retries and oEmbed. HTTP 429 and transient server errors use exponential backoff and honor `Retry-After`. Run one harvest process at a time for consistent pacing. Browser mode can generate multiple subresource requests per navigation.
 
 - **YouTube.** In Google Cloud Console, enable YouTube Data API v3 and create an API key restricted to that API. Put it in `auth.youtube_api_key`. With that slot blank, yt-dlp supplies the available fields. `./sf youtube-uploads @jameshoffmann --limit 25` prints the latest channel upload URLs. The uploads playlist can contain both Shorts and long-form video. [Google YouTube Data API setup](https://developers.google.com/youtube/v3/getting-started)
 - **Reddit.** `./sf reddit-about videos` uses `/r/videos/about.json`. For authorized API access, set a Reddit OAuth bearer token and a descriptive user agent in `[auth]`. A permalink listing contains top-level comments when Reddit exposes them. The parser keeps up to the configured listing limit, caps each body at 2,000 characters, and flags each truncated body. Replies, placeholders, and removed/deleted bodies are excluded. Reddit score has its own signed column. [Reddit API reference](https://www.reddit.com/dev/api/)
-- **Instagram.** For a trusted Instaloader session, run `instaloader --login YOUR_HANDLE --sessionfile /absolute/path/instagram.session` interactively. Set `auth.instagram_username` and `auth.instagram_session`. Alternatively, set `auth.cookie_jar` to a Netscape-format cookie file exported from a browser session you control. yt-dlp uses that jar, and Instaloader imports only Instagram cookies when it has an Instagram session cookie in the jar. Keep session and cookie files private with permissions such as `chmod 600`. [Instaloader login and session options](https://instaloader.github.io/cli-options.html)
+- **Instagram.** For a trusted Instaloader session, run `instaloader --login YOUR_HANDLE --sessionfile /absolute/path/instagram.session` interactively. Set `auth.instagram_username` and `auth.instagram_session`. The cookie-backed yt-dlp fallback uses `auth.cookie_jars.instagram`. Keep session and cookie files private with permissions such as `chmod 600`. [Instaloader login and session options](https://instaloader.github.io/cli-options.html)
 - **TikTok.** yt-dlp is the primary extractor. The newest published pyktok repository commit visible during setup was from October 2025. The pinned Homebrew yt-dlp version handled live TikTok metadata including shares and saves, and the public page parser recovered the follower count for the validation item. [pyktok history](https://github.com/dfreelon/pyktok/commits/) · [yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23)
 
 ## DSH and modsearch
@@ -160,3 +159,28 @@ reddit_session = "reddit.session"
 Reddit access tokens are renewed 60 seconds before expiry and saved in the
 mode-600 session file. `reddit_access_token` remains a fallback. See the
 [Reddit OAuth grant documentation](https://github.com/reddit-archive/reddit/wiki/OAuth2).
+
+### Per-platform cookie jars
+
+Export once from a browser profile you control. This example uses a dedicated
+YouTube Chrome profile. Repeat with that platform's profile, item URL, and jar
+name for TikTok or Instagram.
+
+```bash
+(umask 077; yt-dlp --ignore-config --cookies-from-browser 'chrome:Profile 1' \
+  --cookies cookies-youtube.txt --skip-download -- 'https://www.youtube.com/shorts/IW8j1nNe5xk')
+chmod 600 cookies-youtube.txt
+```
+
+```toml
+[auth]
+cookie_max_age_days = 30
+
+[auth.cookie_jars]
+youtube = "cookies-youtube.txt"
+# tiktok = "cookies-tiktok.txt"
+# instagram = "cookies-instagram.txt"
+```
+
+The scraper checks the Netscape header, sets mode 600, and warns on stderr when
+a configured jar exceeds the age limit. The repository ignores `cookies*.txt`.
