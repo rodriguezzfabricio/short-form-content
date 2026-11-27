@@ -8,6 +8,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from .core import COUNTS, TEXT, hashtags, identify, number, string, timestamp
 from .network import BlockClass, FetchError, RETRYABLE, apify_token, diagnostic, login_url
 from .pages import assigned_json, html_tree, page_data, script_json
+from .reddit_auth import reddit_token
 
 
 @dataclass
@@ -198,7 +199,7 @@ def comment(body, **fields):
 
 
 def reddit_json(item, settings, network):
-    token = settings["auth"]["reddit_access_token"]
+    token = reddit_token(settings, network)
     if not item.item_id:
         _, final, _ = network.get(item.url, "reddit")
         try:
@@ -249,11 +250,35 @@ def reddit_json(item, settings, network):
 def subreddit_about(name, settings, network):
     if not re.fullmatch(r"[\w]+", name, re.ASCII):
         raise ValueError("Invalid subreddit name")
-    token = settings["auth"]["reddit_access_token"]
+    token = reddit_token(settings, network)
     host = "oauth.reddit.com" if token else "www.reddit.com"
     auth = {"Authorization": f"Bearer {token}"} if token else {}
     data, _ = network.json(f"https://{host}/r/{name}/about.json?raw_json=1", "reddit", headers=auth)
     return data.get("data", data)
+
+
+def pullpush(item, settings, network):
+    if not item.item_id:
+        raise FetchError("PullPush needs a resolved Reddit post ID", block_class=BlockClass.EXTRACTOR_ROT)
+    query = urlencode({"ids": item.item_id})
+    raw, _ = network.json(f"https://api.pullpush.io/reddit/search/submission/?{query}", "pullpush")
+    post = next((row for row in raw.get("data", []) if row.get("id") == item.item_id), None)
+    if post is None:
+        raise FetchError("PullPush has no archived snapshot for this post", block_class=BlockClass.EXTRACTOR_ROT)
+    removed = post.get("selftext") in {"[removed]", "[deleted]"}
+    caption = None if removed else string(post.get("selftext"))
+    video = (post.get("secure_media") or post.get("media") or {}).get("reddit_video") or {}
+    stream = media(video.get("hls_url") or video.get("fallback_url"))
+    score = post.get("score")
+    path = post.get("permalink")
+    return Result(normalized(
+        **detected_identity(item, f"https://www.reddit.com{path}" if path else None),
+        title=post.get("title"), caption=caption, published_at=post.get("created_utc"),
+        hashtags=hashtags(caption), creator_handle=None if post.get("author") == "[deleted]" else post.get("author"),
+        comments_count=post.get("num_comments"), subreddit=post.get("subreddit"),
+        duration_seconds=video.get("duration"), reddit_score=score if type(score) is int else None,
+        retrieved_on=timestamp(now=True),
+    ), stream, stream)
 
 
 def tiktok_page(item, body, final):

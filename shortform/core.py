@@ -18,6 +18,10 @@ def config(path=None):
     settings["net"].setdefault("attempt_budgets", {})
     settings["net"].setdefault("proxy_id", "")
     settings["browser"].setdefault("profile_dir", "")
+    settings["rate_seconds"].setdefault("pullpush", 4.5)
+    for key, default in {"reddit_client_id": "", "reddit_client_secret": "", "reddit_refresh_token": "",
+                         "reddit_grant": "client_credentials", "reddit_session": "reddit.session"}.items():
+        settings["auth"].setdefault(key, default)
     override = Path(path or ROOT / "config.local.toml").expanduser().resolve()
     if path or override.is_file():
         with override.open("rb") as stream:
@@ -33,7 +37,7 @@ def config(path=None):
             (override.parent / Path(settings["browser"]["profile_dir"]).expanduser()).resolve())
     for key, value in settings["bin"].items():
         settings["bin"][key] = str(Path(value).expanduser())
-    for key in ("cookie_jar", "instagram_session"):
+    for key in ("cookie_jar", "instagram_session", "reddit_session"):
         if settings["auth"][key]:
             settings["auth"][key] = str((override.parent / Path(settings["auth"][key]).expanduser()).resolve())
     settings["database"] = ROOT / Path(settings["database"]).expanduser()

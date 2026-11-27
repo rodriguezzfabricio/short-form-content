@@ -6,7 +6,7 @@ from .core import timestamp
 from .features import analyze, probe_duration
 from .ledger import SCHEMA
 from .network import BlockClass, FetchError, RETRYABLE, UNAVAILABLE, apify_token, diagnostic
-from .sources import Result, apify, instaloader, public_page, reddit_json, reddit_oembed, video_oembed, yt_dlp
+from .sources import Result, apify, instaloader, public_page, pullpush, reddit_json, reddit_oembed, video_oembed, yt_dlp
 from .youtube_api import YouTubeAPI, fields
 
 
@@ -65,7 +65,7 @@ def local_sources(item, settings, browser):
         pages.append(Rung("proxy", proxy_unconfigured, 0))
     if item.platform == "reddit":
         return [
-            Rung("reddit-json", reddit_json), Rung("yt-dlp", yt_dlp),
+            Rung("reddit-json", reddit_json), Rung("pullpush", pullpush, 1), Rung("yt-dlp", yt_dlp),
             Rung("reddit-oembed", reddit_oembed, 1, breadcrumb=True), *pages,
         ]
     chain = [Rung("yt-dlp", yt_dlp)]
@@ -123,6 +123,7 @@ def collect_local(item, settings, network, args):
     for rung in local_sources(item, settings, use_browser):
         if not should_try(item.platform, rung, record, result, args):
             continue
+        prior_class = record["block_class"]
         latest = try_rung(record, rung, item, settings, network, won=result is not None)
         if latest is None:
             if record["block_class"] == BlockClass.DEAD_CONTENT:
@@ -133,6 +134,9 @@ def collect_local(item, settings, network, args):
                                 if key in {"title", "creator_handle", "thumbnail_url"}})
             continue
         fill(record, latest.fields, overwrite={"canonical_url"})
+        if rung.name == "pullpush":
+            record.update(block_class=prior_class, retrieved_on=latest.fields["retrieved_on"])
+            record["issues"].append({"source": "pullpush", "message": "Archived snapshot. Counts can be stale."})
         if result is None:
             result = latest
         else:

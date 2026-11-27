@@ -139,3 +139,24 @@ whole cap for one call by default, or a smaller `max_charge_usd` per actor under
 `[apify.<platform>]`. It only starts pay-per-event actors whose platform usage
 is included in event pricing, using Apify's charge limit on the POST. The client
 waits up to 240 seconds for a synchronous result.
+
+### Reddit archive and OAuth
+
+When the live Reddit JSON endpoint is blocked, PullPush can provide archived post
+fields, scores, and comment counts. `lane: "pullpush"` and `retrieved_on` identify
+an archive lookup. The retrieval timestamp is when this scraper received the
+archive response. Archived counts can be stale, and some posts have no snapshot.
+Comment bodies still require a source that exposes them.
+
+```toml
+[auth]
+reddit_client_id = ""
+reddit_client_secret = ""
+reddit_grant = "client_credentials" # or "installed_client"
+reddit_refresh_token = "" # optional seed for an authorized refresh grant
+reddit_session = "reddit.session"
+```
+
+Reddit access tokens are renewed 60 seconds before expiry and saved in the
+mode-600 session file. `reddit_access_token` remains a fallback. See the
+[Reddit OAuth grant documentation](https://github.com/reddit-archive/reddit/wiki/OAuth2).

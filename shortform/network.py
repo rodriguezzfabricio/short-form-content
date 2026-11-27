@@ -11,7 +11,7 @@ from decimal import Decimal
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import certifi
 from curl_cffi import requests
@@ -130,8 +130,8 @@ class Network:
         self.apify_remaining -= amount
         return str(amount)
 
-    def request(self, url, headers, data, timeout, max_bytes):
-        profile = self.random.choice(self.profiles)
+    def request(self, url, headers, data, timeout, max_bytes, *, impersonate=None):
+        profile = impersonate or self.random.choice(self.profiles)
         deadline = time.monotonic() + timeout
         for hop in range(11):
             parsed = urlsplit(url)
@@ -193,18 +193,23 @@ class Network:
         self.next_start[service] = max(self.next_start.get(service, 0), time.monotonic() + delay)
         return delay <= rules["max_seconds"]
 
-    def get(self, url, service, *, headers=None, payload=None, timeout=None, max_bytes=8_000_000):
+    def get(self, url, service, *, headers=None, payload=None, form=None, timeout=None, max_bytes=8_000_000):
         headers = dict(headers or {})
-        if urlsplit(url).hostname == "oauth.reddit.com":
+        if urlsplit(url).hostname == "oauth.reddit.com" or form is not None:
             headers.setdefault("User-Agent", self.settings["auth"]["reddit_user_agent"])
         if payload is not None:
             headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode() if payload is not None else None
-        attempts = self.attempts() if payload is None else 1
+        if form is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            data = urlencode(form).encode()
+        attempts = self.attempts() if data is None else 1
         for attempt in range(attempts):
             self.pace(service)
             try:
-                body, response = self.request(url, headers, data, timeout or self.settings["http_timeout"], max_bytes)
+                profile = "chrome" if service == "pullpush" and "chrome" in self.profiles else None
+                body, response = self.request(url, headers, data, timeout or self.settings["http_timeout"],
+                                              max_bytes, impersonate=profile)
             except (requests.exceptions.RequestException, OSError) as exc:
                 if attempt + 1 < attempts and self.backoff(service, attempt):
                     continue
@@ -219,7 +224,10 @@ class Network:
                     content["Content-Type"] = content_type
                 return body, response.url, content.get_content_type()
             if block == BlockClass.RATE_LIMITED or code == 408 or (500 <= code < 600 and block in RETRYABLE):
-                retry_allowed = self.backoff(service, attempt, response.headers.get("Retry-After"))
+                retry_after = response.headers.get("Retry-After")
+                if service == "pullpush" and block == BlockClass.RATE_LIMITED and not retry_after:
+                    retry_after = "240"
+                retry_allowed = self.backoff(service, attempt, retry_after)
                 if attempt + 1 < attempts and retry_allowed:
                     continue
             raise FetchError(f"HTTP {code}", code=code, block_class=block)
