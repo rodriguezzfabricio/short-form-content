@@ -3,8 +3,13 @@ __pycache__/
 *.pyc
 *.sqlite3*
 config.local.toml
+*.local.toml
+.env
+.env.*
 cookies*.txt
 *.session
 media/
 runs/
+/data/
+/reports/
 .DS_Store

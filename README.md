@@ -2,18 +2,31 @@
 
 `./sf harvest URL` collects public item metadata and appends a timestamped sample to the WAL-mode SQLite ledger at `ledger.sqlite3`. It supports YouTube Shorts, TikTok videos, Instagram Reels, and Reddit posts. Completed items emit JSON Lines. Items deferred by a retry window remain queued. The pipeline records `unavailable` for an access restriction or confirmed missing item and `failed` for other extraction failures.
 
+## Research sprint with Claude or Codex
+
+1. Clone the repository and complete the Apple Silicon setup below.
+
+   ```bash
+   git clone https://github.com/rodriguezzfabricio/short-form-content.git
+   cd short-form-content
+   ```
+
+2. Start Claude Code or Codex in the repository root. Tell the agent to read and execute [Michael prompt for claude.md](Michael%20prompt%20for%20claude.md).
+3. Open `reports/research_verdict.md` and `reports/first_video_spec.json` after the agent runs its verification script. The agent writes the sprint-specific Python scripts and reports as part of its run. Local data, reports, media, credentials, and the ledger are ignored by Git.
+
+The prompt contains the full research brief and the shell-to-Python handoff. [VALIDATION_REPORT.md](VALIDATION_REPORT.md) records the scraper checks and remaining source limitations.
+
 ## Setup on an Apple Silicon Mac
 
 1. Install the tools and put Homebrew ahead of Anaconda in your shell.
 
    ```bash
-   HOMEBREW_NO_ANALYTICS=1 brew install yt-dlp ffmpeg deno
+   HOMEBREW_NO_ANALYTICS=1 brew install python@3.12 yt-dlp ffmpeg deno
    export PATH="/opt/homebrew/bin:$PATH"
-   pipx install --python "$(command -v python3.12)" instaloader
    /opt/homebrew/bin/yt-dlp --version
    ```
 
-   The configured yt-dlp minimum is **2026.10.26**. This machine uses Homebrew's **2026.11.23** at `/opt/homebrew/bin/yt-dlp`. The launcher and `config.toml` both select Homebrew explicitly. FFmpeg supplies `ffprobe` too. yt-dlp uses the configured Deno executable for JavaScript challenges.
+   The code requires yt-dlp **2026.10.26** or later. The recorded tests used Homebrew's **2026.11.23** at `/opt/homebrew/bin/yt-dlp`. The launcher and `config.toml` both select Homebrew explicitly. FFmpeg supplies `ffprobe` too. yt-dlp uses the configured Deno executable for JavaScript challenges. For the optional authenticated Instagram path, install `pipx` with Homebrew and run `pipx install --python "$(command -v python3.12)" instaloader`.
 
 2. Create the project environment with Python 3.12.
 
