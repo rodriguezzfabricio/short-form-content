@@ -27,7 +27,8 @@ FEATURES = {
     "speech_ratio_estimate": "REAL",
 }
 TRANSPORT = {"block_class": "TEXT", "lane": "TEXT", "attempt": "INTEGER", "proxy_id": "TEXT"}
-SCHEMA = REQUIRED | METADATA | FEATURES | TRANSPORT
+ARCHIVE = {"retrieved_on": "TEXT", "digest": "TEXT"}
+SCHEMA = REQUIRED | METADATA | FEATURES | TRANSPORT | ARCHIVE
 
 
 def json_string(value):
@@ -54,7 +55,7 @@ def migrate(conn):
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version > 3:
+        if version > 4:
             raise RuntimeError(f"Unsupported ledger schema version {version}")
         if version < 1:
             columns = ", ".join(f"{key} {value}" for key, value in (REQUIRED | METADATA).items())
@@ -70,27 +71,47 @@ def migrate(conn):
             for key, sql_type in TRANSPORT.items():
                 conn.execute(f"ALTER TABLE observations ADD COLUMN {key} {sql_type}")
             conn.execute("PRAGMA user_version=3")
+        if version < 4:
+            for key, sql_type in ARCHIVE.items():
+                conn.execute(f"ALTER TABLE observations ADD COLUMN {key} {sql_type}")
+            conn.execute("""
+                CREATE TABLE queue (
+                    item_key TEXT NOT NULL, platform TEXT NOT NULL, canonical_url TEXT NOT NULL,
+                    source_url TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('pending', 'inflight', 'done', 'blocked')),
+                    attempts INTEGER NOT NULL DEFAULT 0, last_block_class TEXT,
+                    available_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (platform, item_key)
+                )
+            """)
+            conn.execute("CREATE INDEX queue_ready_idx ON queue(state, available_at)")
+            conn.execute("CREATE TABLE apify_calls (digest TEXT PRIMARY KEY, attempted_at TEXT NOT NULL)")
+            conn.execute("PRAGMA user_version=4")
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
 
 
-def upsert(conn, record):
+def upsert(conn, record, *, queue_key=None):
     keys = tuple(SCHEMA)
-    data = tuple(json_string(record[key]) if key in JSON_FIELDS and record[key] is not None
-                 else record[key] for key in keys)
+    data = tuple(json_string(record[key]) if key in JSON_FIELDS and record.get(key) is not None
+                 else record.get(key) for key in keys)
     unique = {"platform", "item_key", "sampled_at"}
     updates = ", ".join(f"{key}=excluded.{key}" for key in keys if key not in unique)
     with conn:
         conn.execute(f"INSERT INTO observations ({', '.join(keys)}) VALUES ({','.join('?' for _ in keys)}) "
                      f"ON CONFLICT (platform,item_key,sampled_at) DO UPDATE SET {updates}", data)
+        if queue_key is not None:
+            state = "done" if record["status"] == "ok" else "blocked"
+            conn.execute("UPDATE queue SET state = ?, last_block_class = ? WHERE platform = ? AND item_key = ?",
+                         (state, record["block_class"], record["platform"], queue_key))
 
 
 def decoded(rows):
     for row in rows:
         record = dict(row)
-        for field in TRANSPORT:
+        for field in TRANSPORT | ARCHIVE:
             record.setdefault(field, None)
         for field in JSON_FIELDS:
             if record[field] is not None:

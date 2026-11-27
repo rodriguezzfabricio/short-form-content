@@ -56,12 +56,14 @@ class FailureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'fixture.sqlite3'
             with connect(path, writable=True) as conn:
-                for column in ('block_class', 'lane', 'attempt', 'proxy_id'):
+                conn.execute('DROP TABLE queue')
+                conn.execute('DROP TABLE apify_calls')
+                for column in ('block_class', 'lane', 'attempt', 'proxy_id', 'retrieved_on', 'digest'):
                     conn.execute(f'ALTER TABLE observations DROP COLUMN {column}')
                 conn.execute('PRAGMA user_version=2')
                 conn.commit()
             with connect(path, writable=True) as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
                 upsert(conn, record)
                 row, = latest(conn)
         self.assertEqual(row['block_class'], 'login_wall')

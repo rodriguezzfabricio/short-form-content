@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
+from functools import partial
 import json
 from itertools import islice
 from pathlib import Path
@@ -14,6 +15,7 @@ from .ledger import aggregates, connect, json_string, latest, time_series, upser
 from .network import FetchError, Network, diagnostic
 from .pages import cleaned_page
 from .pipeline import schedule_group
+from .queue import claim, claim_apify, defer, drain_lock, enqueue, pending_count, recover_inflight
 from .sources import subreddit_about
 from .youtube_api import YouTubeAPI
 
@@ -25,7 +27,7 @@ def arguments():
     parser.add_argument("--config", help="TOML overrides (default config.local.toml if present)")
     commands = parser.add_subparsers(dest="command", required=True)
     collect = commands.add_parser("harvest", help="Harvest one item or a batch as JSON Lines")
-    source = collect.add_mutually_exclusive_group(required=True)
+    source = collect.add_mutually_exclusive_group()
     source.add_argument("url", nargs="?")
     source.add_argument("--batch", metavar="FILE", help="TXT or JSONL file of URLs")
     collect.add_argument("--dry-run", action="store_true", help="Print records without opening SQLite")
@@ -85,32 +87,53 @@ def do_harvest(args, settings, network):
             raise ValueError("--apify-max-usd must be a positive dollar amount") from None
         if not network.apify_remaining.is_finite() or network.apify_remaining <= 0:
             raise ValueError("--apify-max-usd must be a positive dollar amount")
+        if args.dry_run:
+            raise ValueError("--apify-max-usd requires a writable ledger")
     if args.dry_run and args.keep_video:
         raise ValueError("--dry-run cannot be combined with --keep-video")
-    items = iter(input_items(args))
+    if args.dry_run and not (args.url or args.batch):
+        raise ValueError("--dry-run requires a URL or --batch")
+    database = settings["database"]
+    if not args.dry_run:
+        network.apify_claim = partial(claim_apify, database)
+    queued = not args.dry_run and not args.url
     code = 0
-    context = nullcontext() if args.dry_run else connect(settings["database"], writable=True)
+    context = nullcontext() if args.dry_run else connect(database, writable=True)
+    lock = drain_lock(database) if queued else nullcontext()
     deferred = {}
-    with context as conn, ThreadPoolExecutor(max_workers=network.concurrency) as executor:
+
+    def valid_items():
+        nonlocal code
+        for item in input_items(args):
+            if isinstance(item, str):
+                print(item, file=sys.stderr)
+                code = 1
+            else:
+                yield item
+
+    with lock, context as conn, ThreadPoolExecutor(max_workers=network.concurrency) as executor:
         size = 50 if settings["auth"]["youtube_api_key"] else 12
-        while group := list(islice(items, size)):
-            valid = []
-            for item in group:
-                if isinstance(item, str):
-                    print(item, file=sys.stderr)
-                    code = 1
-                else:
-                    valid.append(item)
-            for records, remaining, parked in schedule_group(valid, settings, network, args, executor):
+        if queued:
+            recover_inflight(conn)
+            if args.batch:
+                enqueue(conn, valid_items())
+        items = iter(valid_items())
+        while group := claim(conn, size) if queued else list(islice(items, size)):
+            for records, remaining, parked in schedule_group(group, settings, network, args, executor):
                 if parked:
+                    if queued:
+                        defer(conn, remaining, parked)
                     count = deferred.get(parked.platform, (0, parked))[0]
                     deferred[parked.platform] = (count + len(remaining), parked)
                 for record in records:
                     if conn is not None:
-                        upsert(conn, record)
+                        queue_key = identify(record["source_url"]).key if queued else None
+                        upsert(conn, record, queue_key=queue_key)
                     print(json_string(record), flush=True)
                     if record["status"] != "ok" or collect_failed_features(record, args):
                         code = 1
+        if queued and (pending := pending_count(conn)):
+            print(f"sf: {pending} queued items pending", file=sys.stderr)
     for count, parked in deferred.values():
         print(f"sf: {parked} ({count} pending)", file=sys.stderr)
     return code

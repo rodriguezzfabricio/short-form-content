@@ -108,6 +108,10 @@ class Item:
     url: str
     source_url: str
 
+    @property
+    def key(self):
+        return f"id:{self.item_id}" if self.item_id else f"url:{self.url}"
+
 
 def identify(url):
     url = url.strip()

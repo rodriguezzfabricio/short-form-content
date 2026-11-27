@@ -134,6 +134,7 @@ class Network:
         self.rung_failures = Counter()
         self.broken_rungs = {}
         self.apify_remaining = Decimal(0)
+        self.apify_claim = None
         self.manifest = RunManifest()
 
     @contextmanager
@@ -154,11 +155,15 @@ class Network:
             if self.rung_failures[key] >= 2:
                 self.broken_rungs[platform, lane] = block
 
-    def reserve_apify(self, limit):
+    def reserve_apify(self, limit, item):
         with self.state_lock:
             amount = Decimal(str(limit)) if limit is not None else self.apify_remaining
             if not amount.is_finite() or not 0 < amount <= self.apify_remaining:
                 raise FetchError("Apify run has insufficient spend budget")
+            if not item.item_id or self.apify_claim is None:
+                raise FetchError("Apify requires a stable item ID and a writable ledger")
+            if not self.apify_claim(item):
+                raise FetchError("Apify already attempted this item")
             self.apify_remaining -= amount
             return str(amount)
 

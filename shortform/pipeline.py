@@ -141,7 +141,7 @@ def collect_local(item, settings, network, args):
             continue
         fill(record, latest.fields, overwrite={"canonical_url"})
         if rung.name == "pullpush":
-            record.update(block_class=prior_class, retrieved_on=latest.fields["retrieved_on"])
+            record["block_class"] = prior_class
             record["issues"].append({"source": "pullpush", "message": "Archived snapshot. Counts can be stale."})
         if result is None:
             result = latest

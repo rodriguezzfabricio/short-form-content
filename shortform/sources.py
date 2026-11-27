@@ -1,5 +1,6 @@
 """Normalize platform metadata and keep temporary media URLs out of the ledger."""
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import re
 import subprocess
@@ -285,6 +286,7 @@ def pullpush(item, settings, network):
         comments_count=post.get("num_comments"), subreddit=post.get("subreddit"),
         duration_seconds=video.get("duration"), reddit_score=score if type(score) is int else None,
         retrieved_on=timestamp(now=True),
+        digest=sha256(json.dumps(post, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
     ), stream, stream)
 
 
@@ -417,7 +419,7 @@ def apify(item, settings, network):
     if (current.get("pricingModel") != "PAY_PER_EVENT" or current.get("isPPEPlatformUsagePaidByUser")
             or metadata["data"].get("actorType") == "SERVER"):
         raise FetchError("Apify actor pricing does not support the configured spend cap")
-    charge = network.reserve_apify(actor.get("max_charge_usd"))
+    charge = network.reserve_apify(actor.get("max_charge_usd"), item)
     query = urlencode({"limit": 10, "maxTotalChargeUsd": charge, "restartOnError": "false"})
     rows, _ = network.json(f"{base}/run-sync-get-dataset-items?{query}", "apify", headers=headers,
                            payload=replace_urls(actor["input"], item.url), timeout=240)

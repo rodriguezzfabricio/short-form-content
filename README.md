@@ -198,3 +198,16 @@ Network commands write a JSON manifest under `runs/` and print its path on
 stderr. The manifest includes lane attempts, curl HTTP status and block-class
 counts, response-body bytes, HTTP latency percentiles, and rate-limit wait
 percentiles. HTTP measurements cover curl transfers, including redirects.
+
+### Resuming a batch
+
+`./sf harvest --batch urls.txt` queues the input and drains ready items.
+`./sf harvest` resumes the queue in the configured ledger. Completed and
+blocked entries are skipped. Deferred entries stay pending until the server's
+retry window ends, and interrupted claims are recovered on the next drain.
+A direct item URL still takes a new observation for time-series queries.
+
+A paid Apify attempt needs a stable item ID and a writable ledger. The ledger
+stores its item hash before the POST, so timeouts and URL aliases cannot trigger
+a second paid start. PullPush observations store the archive payload digest and
+retrieval timestamp in the ledger.
