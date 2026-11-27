@@ -15,6 +15,9 @@ def config(path=None):
     with (ROOT / "config.toml").open("rb") as stream:
         settings = tomllib.load(stream)
     settings.setdefault("net", {}).setdefault("impersonate", list(IMPERSONATIONS))
+    settings["net"].setdefault("attempt_budgets", {})
+    settings["net"].setdefault("proxy_id", "")
+    settings["browser"].setdefault("profile_dir", "")
     override = Path(path or ROOT / "config.local.toml").expanduser().resolve()
     if path or override.is_file():
         with override.open("rb") as stream:
@@ -22,6 +25,12 @@ def config(path=None):
     profiles = settings["net"]["impersonate"]
     if not isinstance(profiles, list) or not profiles or any(p not in IMPERSONATIONS for p in profiles):
         raise ValueError("net.impersonate must list chrome, safari, or firefox")
+    budgets = settings["net"]["attempt_budgets"]
+    if not isinstance(budgets, dict) or any(type(value) is not int or value < 0 for value in budgets.values()):
+        raise ValueError("net.attempt_budgets must contain nonnegative integers")
+    if settings["browser"]["profile_dir"]:
+        settings["browser"]["profile_dir"] = str(
+            (override.parent / Path(settings["browser"]["profile_dir"]).expanduser()).resolve())
     for key, value in settings["bin"].items():
         settings["bin"][key] = str(Path(value).expanduser())
     for key in ("cookie_jar", "instagram_session"):

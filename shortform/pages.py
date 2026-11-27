@@ -25,6 +25,13 @@ def browser_tab(settings, endpoint):
                 yield page, timeout
             finally:
                 page.close()
+        elif profile := settings["browser"].get("profile_dir"):
+            context = driver.chromium.launch_persistent_context(
+                profile, executable_path=settings["bin"]["chrome"], timeout=timeout)
+            try:
+                yield context.new_page(), timeout
+            finally:
+                context.close()
         else:
             browser = driver.chromium.launch(executable_path=settings["bin"]["chrome"], timeout=timeout)
             try:
@@ -72,7 +79,7 @@ def browser_fetch(settings, url, endpoint=""):
 def page_data(network, settings, url, *, service="fetch", browser=False, endpoint=""):
     web_url(url)
     if browser or endpoint:
-        attempts = settings["retry"]["attempts"]
+        attempts = network.attempts()
         for attempt in range(attempts):
             network.pace(service)
             try:

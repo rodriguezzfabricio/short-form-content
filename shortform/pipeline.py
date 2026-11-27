@@ -1,9 +1,12 @@
 """Combine local fallback, optional API enrichment, and per-item observations."""
+from dataclasses import dataclass
+from functools import partial
+
 from .core import timestamp
 from .features import analyze, probe_duration
 from .ledger import SCHEMA
-from .network import BlockClass, FetchError, UNAVAILABLE, apify_token, diagnostic
-from .sources import Result, apify, instaloader, public_page, reddit_json, reddit_oembed, yt_dlp
+from .network import BlockClass, FetchError, RETRYABLE, UNAVAILABLE, apify_token, diagnostic
+from .sources import Result, apify, instaloader, public_page, reddit_json, reddit_oembed, video_oembed, yt_dlp
 from .youtube_api import YouTubeAPI, fields
 
 
@@ -37,28 +40,46 @@ def attempt(record, source, method, *, track=True):
     return result
 
 
-def local_sources(item, browser):
+@dataclass(frozen=True)
+class Rung:
+    name: str
+    extract: object
+    budget: int = 2
+    breadcrumb: bool = False
+
+
+def proxy_unconfigured(*args):
+    raise FetchError("Proxy transport is unconfigured")
+
+
+def local_sources(item, settings, browser):
+    auth = settings["auth"]
+    pages = []
+    if browser:
+        pages.append(Rung(f"playwright-{item.platform}", partial(public_page, browser=True)))
+    if item.platform == "instagram" and auth["instagram_username"] and auth["instagram_session"]:
+        pages.insert(0, Rung("instaloader", instaloader))
+    if item.platform != "reddit" and auth["cookie_jar"]:
+        pages.insert(0, Rung("cookie-jar", partial(yt_dlp, cookies=True)))
+    if settings["net"]["proxy_id"]:
+        pages.append(Rung("proxy", proxy_unconfigured, 0))
     if item.platform == "reddit":
         return [
-            ("reddit-json", reddit_json), ("yt-dlp", yt_dlp),
-            *([("playwright-reddit", lambda i, s, n: public_page(i, s, n, browser=True))] if browser else []),
-            ("reddit-oembed", reddit_oembed),
+            Rung("reddit-json", reddit_json), Rung("yt-dlp", yt_dlp),
+            Rung("reddit-oembed", reddit_oembed, 1, breadcrumb=True), *pages,
         ]
-    chain = [("yt-dlp", yt_dlp)]
-    if item.platform == "instagram":
-        chain.append(("instaloader", instaloader))
-    else:
-        chain.append((f"{item.platform}-page", public_page))
-    if browser:
-        chain.append((f"playwright-{item.platform}", lambda i, s, n: public_page(i, s, n, browser=True)))
-    return chain
+    chain = [Rung("yt-dlp", yt_dlp)]
+    if item.platform in {"youtube", "tiktok"}:
+        chain.extend([Rung(f"{item.platform}-oembed", video_oembed, 1, breadcrumb=True),
+                      Rung(f"{item.platform}-page", public_page)])
+    return chain + pages
 
 
-def should_try(platform, name, record, result, args):
+def should_try(platform, rung, record, result, args):
     if result is None:
         return True
-    if name == "reddit-oembed":
-        return False
+    if rung.breadcrumb:
+        return platform != "reddit" and any(record[key] is None for key in ("title", "creator_handle"))
     missing_media = ((args.transcribe or args.features) and result.audio is None
                      or (args.features or args.keep_video) and result.video is None)
     if platform == "reddit":
@@ -69,24 +90,55 @@ def should_try(platform, name, record, result, args):
     return missing_media
 
 
+def try_rung(record, rung, item, settings, network, *, won=False):
+    key = (item.platform, rung.name)
+    if block := network.broken_rungs.get(key):
+        record["issues"].append({"source": rung.name, "block_class": block, "message": "Run breaker is open"})
+        if not (won or rung.breadcrumb) and record["lane"] is None:
+            record.update(lane=rung.name, block_class=block)
+        return None
+    budget = settings["net"]["attempt_budgets"].get(rung.name, rung.budget)
+    if rung.name == "apify":
+        budget = min(1, budget)
+    for _ in range(budget):
+        track = not (won or rung.breadcrumb)
+        if not track:
+            record["attempt"] = (record["attempt"] or 0) + 1
+        with network.rung(*key):
+            result = attempt(record, rung.name, lambda: rung.extract(item, settings, network), track=track)
+        if result is not None:
+            return result
+        block = record["issues"][-1]["block_class"]
+        network.fail_rung(*key, block)
+        if block not in RETRYABLE or key in network.broken_rungs:
+            break
+    return None
+
+
 def collect_local(item, settings, network, args):
     record = build_record(item)
     result = None
-    use_browser = args.browser or bool(settings["browser"]["cdp_endpoint"])
-    for name, extractor in local_sources(item, use_browser):
-        if not should_try(item.platform, name, record, result, args):
+    breadcrumbs = {}
+    use_browser = args.browser or any(settings["browser"].get(key) for key in ("cdp_endpoint", "profile_dir"))
+    for rung in local_sources(item, settings, use_browser):
+        if not should_try(item.platform, rung, record, result, args):
             continue
-        latest = attempt(record, name, lambda: extractor(item, settings, network))
-        if latest is not None:
-            fill(record, latest.fields, overwrite={"canonical_url"})
-            if result is None:
-                result = latest
-            else:
-                result.audio = result.audio or latest.audio
-                result.video = result.video or latest.video
-    if result is not None:
-        record["block_class"] = None
-    return record, result
+        latest = try_rung(record, rung, item, settings, network, won=result is not None)
+        if latest is None:
+            if record["block_class"] == BlockClass.DEAD_CONTENT:
+                break
+            continue
+        if rung.breadcrumb:
+            breadcrumbs.update({key: value for key, value in latest.fields.items()
+                                if key in {"title", "creator_handle", "thumbnail_url"}})
+            continue
+        fill(record, latest.fields, overwrite={"canonical_url"})
+        if result is None:
+            result = latest
+        else:
+            result.audio = result.audio or latest.audio
+            result.video = result.video or latest.video
+    return record, result, breadcrumbs
 
 
 def youtube_enrichment(group, settings, network):
@@ -111,7 +163,7 @@ def youtube_enrichment(group, settings, network):
 def harvest(group, settings, network, args):
     videos, channels, api_issues = youtube_enrichment(group, settings, network)
     for item in group:
-        record, result = collect_local(item, settings, network, args)
+        record, result, breadcrumbs = collect_local(item, settings, network, args)
         if item.platform == "youtube" and settings["auth"]["youtube_api_key"]:
             record["extractor_path"].append("youtube-data-api")
             record["issues"].extend({"source": "youtube-data-api", "message": message} for message in api_issues)
@@ -125,10 +177,14 @@ def harvest(group, settings, network, args):
                 record.update(lane="youtube-data-api", block_class=None)
             elif not api_issues:
                 record["issues"].append({"source": "youtube-data-api", "message": "Public video absent from videos.list"})
-        if result is None and apify_token():
-            result = attempt(record, "apify", lambda: apify(item, settings, network))
+        if (result is None and record["block_class"] != BlockClass.DEAD_CONTENT
+                and network.apify_remaining > 0 and apify_token()):
+            result = try_rung(record, Rung("apify", apify, 1), item, settings, network)
             if result is not None:
                 fill(record, result.fields, overwrite={"canonical_url"})
+        fill(record, breadcrumbs)
+        if thumbnail := breadcrumbs.get("thumbnail_url"):
+            record["thumbnail_url"] = thumbnail
         if result is not None and item.platform == "instagram" and record["duration_seconds"] is None and result.video:
             def duration_probe():
                 network.pace(item.platform)

@@ -61,17 +61,17 @@ def detected_identity(item, url=None, item_id=None):
     return {"item_id": item.item_id or item_id}
 
 
-def yt_args(settings, platform):
+def yt_args(settings, platform, *, cookies=False, retries=1):
     auth = settings["auth"]
     args = [
         settings["bin"]["yt_dlp"], "--ignore-config", "--no-playlist", "--no-cache-dir",
         "--impersonate", "chrome",
         "--js-runtimes", f'deno:{settings["bin"]["deno"]}', "--socket-timeout", str(settings["http_timeout"]),
-        "--retries", "1", "--extractor-retries", "1", "--retry-sleep", "http:exp=2:10",
+        "--retries", str(retries), "--extractor-retries", str(retries), "--retry-sleep", "http:exp=2:10",
         "--retry-sleep", "extractor:exp=2:10",
         "--sleep-requests", str(settings["rate_seconds"][platform]),
     ]
-    if auth["cookie_jar"]:
+    if cookies and auth["cookie_jar"]:
         args.extend(["--cookies", auth["cookie_jar"]])
     return args
 
@@ -95,7 +95,7 @@ def extractor_class(error, *, source):
 
 
 def subprocess_json(argv, settings, network, platform, *, source):
-    attempts = settings["retry"]["attempts"]
+    attempts = network.attempts()
     for attempt in range(attempts):
         network.pace(platform)
         try:
@@ -122,11 +122,11 @@ def subprocess_json(argv, settings, network, platform, *, source):
         raise FetchError(diagnostic(error), block_class=block)
 
 
-def yt_dlp(item, settings, network):
+def yt_dlp(item, settings, network, *, cookies=False):
     options = ["--ignore-no-formats-error", "--dump-single-json", "--"] if item.platform == "reddit" else [
         "--ignore-no-formats-error", "--dump-json", "--",
     ]
-    raw = subprocess_json(yt_args(settings, item.platform) + options + [item.url],
+    raw = subprocess_json(yt_args(settings, item.platform, cookies=cookies, retries=0) + options + [item.url],
                           settings, network, item.platform, source="yt-dlp")
     availability = raw.get("availability")
     if availability in {"private", "needs_auth", "subscriber_only", "premium_only"}:
@@ -372,9 +372,23 @@ def apify(item, settings, network):
     if not actor.get("actor"):
         raise FetchError("No Apify actor is configured for this platform")
     name = quote(actor["actor"].replace("/", "~"), safe="~")
-    rows, _ = network.json(f"https://api.apify.com/v2/acts/{name}/run-sync-get-dataset-items?limit=10",
-                           "apify", headers={"Authorization": f"Bearer {apify_token()}"},
-                           payload=replace_urls(actor["input"], item.url), timeout=settings["extract_timeout"])
+    base = f"https://api.apify.com/v2/acts/{name}"
+    headers = {"Authorization": f"Bearer {apify_token()}"}
+    if network.apify_remaining <= 0 or not apify_token():
+        raise FetchError("Apify requires a token and a positive per-run spend cap")
+    metadata, _ = network.json(base, "apify", headers=headers)
+    prices = metadata["data"].get("pricingInfos", [])
+    now = timestamp(now=True)
+    current = max((price for price in prices if (price.get("startedAt") or "") <= now
+                   and (price.get("notifiedAboutFutureChangeAt") or price.get("startedAt") or "") <= now),
+                  key=lambda price: price.get("startedAt") or "", default={})
+    if (current.get("pricingModel") != "PAY_PER_EVENT" or current.get("isPPEPlatformUsagePaidByUser")
+            or metadata["data"].get("actorType") == "SERVER"):
+        raise FetchError("Apify actor pricing does not support the configured spend cap")
+    charge = network.reserve_apify(actor.get("max_charge_usd"))
+    query = urlencode({"limit": 10, "maxTotalChargeUsd": charge, "restartOnError": "false"})
+    rows, _ = network.json(f"{base}/run-sync-get-dataset-items?{query}", "apify", headers=headers,
+                           payload=replace_urls(actor["input"], item.url), timeout=240)
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or row.get("error") or row.get("errorDescription"):
             continue
@@ -426,6 +440,19 @@ def reddit_oembed(item, settings, network):
     sub = re.match(r"/r/([\w]+)/", urlsplit(identity["canonical_url"]).path)
     return Result(normalized(**identity, title=raw["title"], creator_handle=raw.get("author_name"),
                              subreddit=sub[1] if sub else None))
+
+
+def video_oembed(item, settings, network):
+    hosts = {"youtube": "www.youtube.com", "tiktok": "www.tiktok.com"}
+    host = hosts[item.platform]
+    query = urlencode({"url": item.url, "format": "json"} if item.platform == "youtube" else {"url": item.url})
+    raw, _ = network.json(f"https://{host}/oembed?{query}", item.platform)
+    if str(raw.get("provider_name", "")).casefold() != item.platform:
+        raise FetchError("oEmbed returned an unexpected provider", block_class=BlockClass.EXTRACTOR_ROT)
+    thumbnail = media(raw.get("thumbnail_url"))
+    return Result(normalized(title=raw.get("title"), creator_handle=first(
+        handle_from_url(raw.get("author_url")), raw.get("author_name")),
+        thumbnail_url=thumbnail.url if thumbnail else None))
 
 
 def instagram_page(item, body, final):

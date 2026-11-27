@@ -10,7 +10,7 @@ from shortform.core import config, identify
 from shortform.ledger import connect, latest, upsert
 from shortform.network import BlockClass, FetchError, Network, http_class, transport_class
 from shortform.pages import page_data
-from shortform.pipeline import harvest
+from shortform.pipeline import Rung, harvest
 from shortform.sources import extractor_class
 
 
@@ -49,7 +49,7 @@ class FailureTest(unittest.TestCase):
         item = identify('https://www.reddit.com/r/videos/comments/6rrwyj/')
         args = SimpleNamespace(browser=False, transcribe=False, features=False, keep_video=False)
         block = http_class(403, item.url + '.json')
-        with patch('shortform.pipeline.local_sources', return_value=[('reddit-json', raise_fetch(block))]), patch(
+        with patch('shortform.pipeline.local_sources', return_value=[Rung('reddit-json', raise_fetch(block))]), patch(
             'shortform.pipeline.apify_token', return_value=''
         ):
             record, = harvest([item], settings, Network(settings), args)

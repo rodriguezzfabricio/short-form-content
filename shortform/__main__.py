@@ -1,6 +1,7 @@
 """Bash-friendly short-form research commands."""
 import argparse
 from contextlib import nullcontext
+from decimal import Decimal, InvalidOperation
 import json
 from itertools import islice
 from pathlib import Path
@@ -31,6 +32,7 @@ def arguments():
     collect.add_argument("--features", action="store_true", help="Measure cuts, integrated LUFS, and silence")
     collect.add_argument("--keep-video", action="store_true", help="Save media only when explicitly requested")
     collect.add_argument("--browser", action="store_true", help="Allow local Chrome/CDP page fallback")
+    collect.add_argument("--apify-max-usd", help="Per-run maximum Apify spend in USD")
     read = commands.add_parser("query", help="Read the SQLite ledger as JSON Lines")
     queries = read.add_subparsers(dest="query", required=True)
     recent = queries.add_parser("latest")
@@ -75,6 +77,13 @@ def input_items(args):
 
 
 def do_harvest(args, settings, network):
+    if args.apify_max_usd is not None:
+        try:
+            network.apify_remaining = Decimal(args.apify_max_usd)
+        except InvalidOperation:
+            raise ValueError("--apify-max-usd must be a positive dollar amount") from None
+        if not network.apify_remaining.is_finite() or network.apify_remaining <= 0:
+            raise ValueError("--apify-max-usd must be a positive dollar amount")
     if args.dry_run and args.keep_video:
         raise ValueError("--dry-run cannot be combined with --keep-video")
     items = iter(input_items(args))

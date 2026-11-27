@@ -107,3 +107,35 @@ Local commands also work independently of a DSH session.
 | Media, nullable | `transcript`, `transcript_words`, `transcript_language`, `scene_timestamps`, `cuts_per_minute`, `loudness_lufs`, `audio_duration_seconds`, `silence_seconds`, `silence_ratio`, `speech_ratio_estimate` |
 
 Timestamp fields are UTC ISO-8601. A date-only publication source produces a null timestamp. An empty list represents an observed empty collection and null represents missing data. JSON columns are stored as SQLite JSON text and decoded by the Python helpers. Counts are from the source shown in `extractor_path`, and like and view definitions can vary by platform. For the numeric input to downstream modeling, run `.venv/bin/python example_loader.py`. `shortform/ledger.py` also provides latest, time series, and latest-per-item aggregates by creator or hashtag.
+
+### Transport overrides
+
+Set these in `config.local.toml` when needed. The default HTTP rotation uses Chrome,
+Safari, and Firefox. Each eligible fallback gets up to two attempts by default.
+Breadcrumbs and Apify get one. A rung stops for the run after two failures of the
+same class on its platform.
+
+```toml
+[net]
+impersonate = ["chrome", "safari", "firefox"]
+# seed = 42
+proxy_id = ""
+
+[net.attempt_budgets]
+yt-dlp = 2
+tiktok-oembed = 1
+
+[browser]
+# profile_dir = "media/browser-profile"
+# cdp_endpoint = "http://127.0.0.1:9222"
+```
+
+A browser profile or CDP endpoint is optional. Use a dedicated Chrome profile for
+`profile_dir`. oEmbed fills missing display metadata, and harvest JSONL includes a
+`thumbnail_url` when available. An oEmbed-only result stays failed or unavailable.
+
+Apify requires both `APIFY_TOKEN` and `--apify-max-usd`. The client reserves the
+whole cap for one call by default, or a smaller `max_charge_usd` per actor under
+`[apify.<platform>]`. It only starts pay-per-event actors whose platform usage
+is included in event pricing, using Apify's charge limit on the POST. The client
+waits up to 240 seconds for a synchronous result.

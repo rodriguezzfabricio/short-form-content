@@ -4,6 +4,10 @@ import os
 import random
 import re
 import time
+from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+from decimal import Decimal
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
@@ -97,6 +101,34 @@ class Network:
         self.next_start = {}
         self.profiles = settings.get("net", {}).get("impersonate", IMPERSONATIONS)
         self.random = random.Random(settings.get("net", {}).get("seed"))
+        self.active_rung = ContextVar("active_rung", default=None)
+        self.rung_failures = Counter()
+        self.broken_rungs = {}
+        self.apify_remaining = Decimal(0)
+
+    @contextmanager
+    def rung(self, platform, lane):
+        token = self.active_rung.set((platform, lane))
+        try:
+            yield
+        finally:
+            self.active_rung.reset(token)
+
+    def attempts(self):
+        return 1 if self.active_rung.get() else self.settings["retry"]["attempts"]
+
+    def fail_rung(self, platform, lane, block):
+        key = (platform, lane, block)
+        self.rung_failures[key] += 1
+        if self.rung_failures[key] >= 2:
+            self.broken_rungs[platform, lane] = block
+
+    def reserve_apify(self, limit):
+        amount = Decimal(str(limit)) if limit is not None else self.apify_remaining
+        if not amount.is_finite() or not 0 < amount <= self.apify_remaining:
+            raise FetchError("Apify run has insufficient spend budget")
+        self.apify_remaining -= amount
+        return str(amount)
 
     def request(self, url, headers, data, timeout, max_bytes):
         profile = self.random.choice(self.profiles)
@@ -168,7 +200,7 @@ class Network:
         if payload is not None:
             headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode() if payload is not None else None
-        attempts = self.settings["retry"]["attempts"] if payload is None else 1
+        attempts = self.attempts() if payload is None else 1
         for attempt in range(attempts):
             self.pace(service)
             try:
