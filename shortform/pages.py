@@ -62,7 +62,8 @@ def browser_fetch(settings, url, endpoint=""):
                     raise FetchError("Browser verification remained active", code=code,
                                      block_class=BlockClass.JS_CHALLENGE) from None
             elif code >= 400 or block == BlockClass.LOGIN_WALL:
-                raise FetchError(f"Browser HTTP {code}", code=code, block_class=block)
+                raise FetchError(f"Browser HTTP {code}", code=code, block_class=block,
+                                 retry_after=headers.get("retry-after"))
             if "json" in headers.get("content-type", ""):
                 return response.body(), page.url, "application/json"
             if urlsplit(url).hostname in {"www.reddit.com", "reddit.com"}:
@@ -83,11 +84,15 @@ def page_data(network, settings, url, *, service="fetch", browser=False, endpoin
         for attempt in range(attempts):
             network.pace(service)
             try:
-                return browser_fetch(settings, url, endpoint)
+                with network.browser_slot, network.slot:
+                    result = browser_fetch(settings, url, endpoint)
+                network.outcome(service, True)
+                return result
             except FetchError as exc:
+                network.outcome(service, False)
                 if exc.code not in {403, 429, 500, 502, 503, 504}:
                     raise
-                network.backoff(service, attempt)
+                network.backoff(service, attempt, exc.retry_after, block_class=exc.block_class)
                 if attempt + 1 == attempts:
                     raise
     return network.get(url, service)

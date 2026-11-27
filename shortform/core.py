@@ -21,6 +21,7 @@ def config(path=None):
     settings.setdefault("net", {}).setdefault("impersonate", list(IMPERSONATIONS))
     settings["net"].setdefault("attempt_budgets", {})
     settings["net"].setdefault("proxy_id", "")
+    settings["net"].setdefault("concurrency", 4)
     settings["browser"].setdefault("profile_dir", "")
     settings["auth"].setdefault("cookie_jars", {})
     settings["auth"].setdefault("cookie_max_age_days", 30)
@@ -38,6 +39,12 @@ def config(path=None):
     budgets = settings["net"]["attempt_budgets"]
     if not isinstance(budgets, dict) or any(type(value) is not int or value < 0 for value in budgets.values()):
         raise ValueError("net.attempt_budgets must contain nonnegative integers")
+    cap = settings["net"]["concurrency"]
+    if type(cap) is not int or not 4 <= cap <= 6:
+        raise ValueError("net.concurrency must be between 4 and 6")
+    ceiling = settings["net"].setdefault("retry_wait_ceiling_seconds", settings["retry"]["max_seconds"])
+    if type(ceiling) not in {int, float} or not math.isfinite(ceiling) or ceiling < 0:
+        raise ValueError("net.retry_wait_ceiling_seconds must be finite and nonnegative")
     if settings["browser"]["profile_dir"]:
         settings["browser"]["profile_dir"] = str(
             (override.parent / Path(settings["browser"]["profile_dir"]).expanduser()).resolve())

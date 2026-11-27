@@ -184,3 +184,12 @@ youtube = "cookies-youtube.txt"
 
 The scraper checks the Netscape header, sets mode 600, and warns on stderr when
 a configured jar exceeds the age limit. The repository ignores `cookies*.txt`.
+
+### Retry windows
+
+Harvest processes one group per platform with a default four-worker cap
+(`net.concurrency` accepts 4–6). Requests keep the `rate_seconds` floor and
+adapt their intervals to outcomes. A Retry-After at or below
+`net.retry_wait_ceiling_seconds` delays that platform. A longer window defers
+its remaining work while other platforms continue. Whisper and media analysis
+run one item at a time.

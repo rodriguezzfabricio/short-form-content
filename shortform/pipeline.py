@@ -1,11 +1,12 @@
 """Combine local fallback, optional API enrichment, and per-item observations."""
 from dataclasses import dataclass
 from functools import partial
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .core import timestamp
 from .features import analyze, probe_duration
 from .ledger import SCHEMA
-from .network import BlockClass, FetchError, RETRYABLE, UNAVAILABLE, apify_token, diagnostic
+from .network import BlockClass, FetchError, PlatformParked, RETRYABLE, UNAVAILABLE, apify_token, diagnostic
 from .sources import Result, apify, instaloader, public_page, pullpush, reddit_json, reddit_oembed, video_oembed, yt_dlp
 from .youtube_api import YouTubeAPI, fields
 
@@ -104,8 +105,12 @@ def try_rung(record, rung, item, settings, network, *, won=False):
         track = not (won or rung.breadcrumb)
         if not track:
             record["attempt"] = (record["attempt"] or 0) + 1
-        with network.rung(*key):
-            result = attempt(record, rung.name, lambda: rung.extract(item, settings, network), track=track)
+        try:
+            with network.rung(*key):
+                result = attempt(record, rung.name, lambda: rung.extract(item, settings, network), track=track)
+        except PlatformParked as exc:
+            network.fail_rung(*key, exc.block_class)
+            raise
         if result is not None:
             return result
         block = record["issues"][-1]["block_class"]
@@ -165,7 +170,8 @@ def youtube_enrichment(group, settings, network):
 
 
 def harvest(group, settings, network, args):
-    videos, channels, api_issues = youtube_enrichment(group, settings, network)
+    with network.rung("youtube", "youtube-data-api"):
+        videos, channels, api_issues = youtube_enrichment(group, settings, network)
     for item in group:
         record, result, breadcrumbs = collect_local(item, settings, network, args)
         if item.platform == "youtube" and settings["auth"]["youtube_api_key"]:
@@ -201,6 +207,28 @@ def harvest(group, settings, network, args):
         record["status"] = ("ok" if result is not None else
                             "unavailable" if record["block_class"] in UNAVAILABLE else "failed")
         if result is not None and (args.transcribe or args.features or args.keep_video):
-            analyze(record, result, settings, network, words=args.transcribe, features=args.features,
-                    keep_video=args.keep_video)
+            with network.media_slot:
+                analyze(record, result, settings, network, words=args.transcribe, features=args.features,
+                        keep_video=args.keep_video)
         yield record
+
+
+def schedule_group(group, settings, network, args, executor):
+    by_platform = {}
+    for item in group:
+        by_platform.setdefault(item.platform, []).append(item)
+
+    def collect(items):
+        records = []
+        parked = network.park_for(items[0].platform)
+        if parked is None:
+            try:
+                for record in harvest(items, settings, network, args):
+                    records.append(record)
+            except PlatformParked as exc:
+                parked = exc
+        return records, items[len(records):], parked
+
+    jobs = [executor.submit(collect, items) for items in by_platform.values()]
+    for job in as_completed(jobs):
+        yield job.result()

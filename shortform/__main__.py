@@ -1,5 +1,6 @@
 """Bash-friendly short-form research commands."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
 import json
@@ -12,7 +13,7 @@ from .core import config, identify
 from .ledger import aggregates, connect, json_string, latest, time_series, upsert
 from .network import FetchError, Network, diagnostic
 from .pages import cleaned_page
-from .pipeline import harvest
+from .pipeline import schedule_group
 from .sources import subreddit_about
 from .youtube_api import YouTubeAPI
 
@@ -89,8 +90,9 @@ def do_harvest(args, settings, network):
     items = iter(input_items(args))
     code = 0
     context = nullcontext() if args.dry_run else connect(settings["database"], writable=True)
-    with context as conn:
-        size = 50 if settings["auth"]["youtube_api_key"] else 1
+    deferred = {}
+    with context as conn, ThreadPoolExecutor(max_workers=network.concurrency) as executor:
+        size = 50 if settings["auth"]["youtube_api_key"] else 12
         while group := list(islice(items, size)):
             valid = []
             for item in group:
@@ -99,12 +101,18 @@ def do_harvest(args, settings, network):
                     code = 1
                 else:
                     valid.append(item)
-            for record in harvest(valid, settings, network, args):
-                if conn is not None:
-                    upsert(conn, record)
-                print(json_string(record), flush=True)
-                if record["status"] != "ok" or collect_failed_features(record, args):
-                    code = 1
+            for records, remaining, parked in schedule_group(valid, settings, network, args, executor):
+                if parked:
+                    count = deferred.get(parked.platform, (0, parked))[0]
+                    deferred[parked.platform] = (count + len(remaining), parked)
+                for record in records:
+                    if conn is not None:
+                        upsert(conn, record)
+                    print(json_string(record), flush=True)
+                    if record["status"] != "ok" or collect_failed_features(record, args):
+                        code = 1
+    for count, parked in deferred.values():
+        print(f"sf: {parked} ({count} pending)", file=sys.stderr)
     return code
 
 

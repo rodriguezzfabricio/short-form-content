@@ -1,5 +1,6 @@
 """Bounded HTTP requests and per-service retry pacing."""
 import json
+import math
 import os
 import random
 import re
@@ -7,10 +8,12 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from decimal import Decimal
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
+from threading import BoundedSemaphore, Lock
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import certifi
@@ -78,9 +81,10 @@ def transport_class(exc):
 
 
 class FetchError(RuntimeError):
-    def __init__(self, message, *, code=None, block_class=None, unavailable=False):
+    def __init__(self, message, *, code=None, block_class=None, unavailable=False, retry_after=None):
         super().__init__(message)
         self.code = code
+        self.retry_after = retry_after
         self.block_class = block_class or (
             BlockClass.DEAD_CONTENT if unavailable else http_class(code)
         )
@@ -88,6 +92,20 @@ class FetchError(RuntimeError):
     @property
     def unavailable(self):
         return self.block_class in UNAVAILABLE
+
+
+class PlatformParked(RuntimeError):
+    def __init__(self, platform, until, block_class):
+        super().__init__(f"{platform} deferred for {max(0, math.ceil(until - time.monotonic()))} seconds")
+        self.platform = platform
+        self.until = until
+        self.block_class = block_class
+
+
+@dataclass
+class Bucket:
+    ready: float = 0.0
+    success_rate: float = 1.0
 
 
 def diagnostic(message):
@@ -98,9 +116,19 @@ def diagnostic(message):
 class Network:
     def __init__(self, settings):
         self.settings = settings
-        self.next_start = {}
-        self.profiles = settings.get("net", {}).get("impersonate", IMPERSONATIONS)
-        self.random = random.Random(settings.get("net", {}).get("seed"))
+        net = settings.get("net", {})
+        self.profiles = net.get("impersonate", IMPERSONATIONS)
+        self.random = random.Random(net.get("seed"))
+        self.concurrency = net.get("concurrency", 4)
+        self.wait_ceiling = net.get("retry_wait_ceiling_seconds", settings["retry"]["max_seconds"])
+        self.slot = BoundedSemaphore(self.concurrency)
+        self.browser_slot = Lock()
+        self.media_slot = Lock()
+        self.state_lock = Lock()
+        self.buckets = {}
+        self.service_ready = {}
+        self.cooldowns = {}
+        self.parks = {}
         self.active_rung = ContextVar("active_rung", default=None)
         self.rung_failures = Counter()
         self.broken_rungs = {}
@@ -119,16 +147,18 @@ class Network:
 
     def fail_rung(self, platform, lane, block):
         key = (platform, lane, block)
-        self.rung_failures[key] += 1
-        if self.rung_failures[key] >= 2:
-            self.broken_rungs[platform, lane] = block
+        with self.state_lock:
+            self.rung_failures[key] += 1
+            if self.rung_failures[key] >= 2:
+                self.broken_rungs[platform, lane] = block
 
     def reserve_apify(self, limit):
-        amount = Decimal(str(limit)) if limit is not None else self.apify_remaining
-        if not amount.is_finite() or not 0 < amount <= self.apify_remaining:
-            raise FetchError("Apify run has insufficient spend budget")
-        self.apify_remaining -= amount
-        return str(amount)
+        with self.state_lock:
+            amount = Decimal(str(limit)) if limit is not None else self.apify_remaining
+            if not amount.is_finite() or not 0 < amount <= self.apify_remaining:
+                raise FetchError("Apify run has insufficient spend budget")
+            self.apify_remaining -= amount
+            return str(amount)
 
     def request(self, url, headers, data, timeout, max_bytes, *, impersonate=None):
         profile = impersonate or self.random.choice(self.profiles)
@@ -171,27 +201,68 @@ class Network:
             return bytes(body), response
 
     def pace(self, service):
-        now = time.monotonic()
-        delay = max(0, self.next_start.get(service, now) - now)
-        max_wait = max(self.settings["retry"]["max_seconds"], self.settings["rate_seconds"].get(service, 2))
-        if delay > max_wait:
-            raise FetchError(f"{service} requested a longer retry window; try again in {int(delay) + 1} seconds", code=429)
-        time.sleep(delay)
-        self.next_start[service] = time.monotonic() + self.settings["rate_seconds"].get(service, 2)
+        key = self.pacing_key(service)
+        platform = key[0]
+        floor = self.settings["rate_seconds"].get(service, 2)
+        while True:
+            with self.state_lock:
+                now = time.monotonic()
+                parked = self.parks.get(platform)
+                if parked and parked.until > now:
+                    raise PlatformParked(platform, parked.until, parked.block_class)
+                bucket = self.buckets.setdefault(key, Bucket())
+                ready = max(bucket.ready, self.service_ready.get(service, 0), self.cooldowns.get(platform, 0))
+                if ready <= now:
+                    interval = floor * (1 + 2 * (1 - bucket.success_rate) + self.random.uniform(0, 0.12))
+                    bucket.ready = now + interval
+                    self.service_ready[service] = now + floor
+                    return
+            time.sleep(ready - now)
 
-    def backoff(self, service, attempt, retry_after=None):
+    def pacing_key(self, service):
+        platform, lane = self.active_rung.get() or (service, service)
+        if service in {"fetch", "pullpush", "reddit_oauth", "youtube_api", "apify"}:
+            lane = service
+        proxy = self.settings.get("net", {}).get("proxy_id") if lane == "proxy" else None
+        return platform, lane, proxy
+
+    def park_for(self, platform):
+        with self.state_lock:
+            parked = self.parks.get(platform)
+            return parked if parked and parked.until > time.monotonic() else None
+
+    def outcome(self, service, success):
+        with self.state_lock:
+            bucket = self.buckets.setdefault(self.pacing_key(service), Bucket())
+            bucket.success_rate = 0.8 * bucket.success_rate + 0.2 * success
+
+    def backoff(self, service, attempt, retry_after=None, *, block_class=BlockClass.TRANSIENT):
         rules = self.settings["retry"]
         delay = min(rules["max_seconds"], rules["base_seconds"] * 2**attempt)
+        wait = 0
         if retry_after:
             try:
-                delay = max(delay, float(retry_after))
+                wait = float(retry_after)
             except ValueError:
                 try:
-                    delay = max(delay, parsedate_to_datetime(retry_after).timestamp() - time.time())
+                    wait = parsedate_to_datetime(retry_after).timestamp() - time.time()
                 except (TypeError, ValueError, OverflowError):
                     pass
-        self.next_start[service] = max(self.next_start.get(service, 0), time.monotonic() + delay)
-        return delay <= rules["max_seconds"]
+        if not math.isfinite(wait):
+            wait = 0
+        key = self.pacing_key(service)
+        platform = key[0]
+        until = time.monotonic() + max(delay, wait)
+        with self.state_lock:
+            bucket = self.buckets.setdefault(key, Bucket())
+            bucket.ready = max(bucket.ready, until)
+            if wait > 0:
+                self.cooldowns[platform] = max(self.cooldowns.get(platform, 0), until)
+            if wait > self.wait_ceiling:
+                parked = PlatformParked(platform, self.cooldowns[platform], block_class)
+                self.parks[platform] = parked
+                raise parked
+        return True
 
     def get(self, url, service, *, headers=None, payload=None, form=None, timeout=None, max_bytes=8_000_000):
         headers = dict(headers or {})
@@ -208,9 +279,11 @@ class Network:
             self.pace(service)
             try:
                 profile = "chrome" if service == "pullpush" and "chrome" in self.profiles else None
-                body, response = self.request(url, headers, data, timeout or self.settings["http_timeout"],
-                                              max_bytes, impersonate=profile)
+                with self.slot:
+                    body, response = self.request(url, headers, data, timeout or self.settings["http_timeout"],
+                                                  max_bytes, impersonate=profile)
             except (requests.exceptions.RequestException, OSError) as exc:
+                self.outcome(service, False)
                 if attempt + 1 < attempts and self.backoff(service, attempt):
                     continue
                 raise FetchError(f"Network error: {diagnostic(exc)}", block_class=transport_class(exc)) from None
@@ -219,15 +292,17 @@ class Network:
                                redirected=response.url != url,
                                authenticated=any(key.casefold() in SENSITIVE_HEADERS for key in headers))
             if 200 <= code < 300 and block == BlockClass.TRANSIENT:
+                self.outcome(service, True)
                 content = Message()
                 if content_type := response.headers.get("Content-Type"):
                     content["Content-Type"] = content_type
                 return body, response.url, content.get_content_type()
+            self.outcome(service, False)
             if block == BlockClass.RATE_LIMITED or code == 408 or (500 <= code < 600 and block in RETRYABLE):
                 retry_after = response.headers.get("Retry-After")
                 if service == "pullpush" and block == BlockClass.RATE_LIMITED and not retry_after:
                     retry_after = "240"
-                retry_allowed = self.backoff(service, attempt, retry_after)
+                retry_allowed = self.backoff(service, attempt, retry_after, block_class=block)
                 if attempt + 1 < attempts and retry_allowed:
                     continue
             raise FetchError(f"HTTP {code}", code=code, block_class=block)

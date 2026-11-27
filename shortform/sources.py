@@ -100,24 +100,31 @@ def subprocess_json(argv, settings, network, platform, *, source):
     for attempt in range(attempts):
         network.pace(platform)
         try:
-            response = subprocess.run(argv, capture_output=True, text=True, timeout=settings["extract_timeout"])
+            with network.slot:
+                response = subprocess.run(argv, capture_output=True, text=True, timeout=settings["extract_timeout"])
         except subprocess.TimeoutExpired:
             error = "Extractor timed out"
         except OSError as exc:
+            network.outcome(platform, False)
             raise FetchError(f"{source}: {diagnostic(exc)}", block_class=BlockClass.EXTRACTOR_ROT) from None
         else:
             if response.returncode == 0:
                 try:
-                    return json.loads(response.stdout)
+                    raw = json.loads(response.stdout)
                 except ValueError:
+                    network.outcome(platform, False)
                     raise FetchError("Extractor did not return a JSON record",
                                      block_class=BlockClass.EXTRACTOR_ROT) from None
+                network.outcome(platform, True)
+                return raw
             lines = response.stderr.strip().splitlines()
             error = next((line for line in reversed(lines) if "ERROR:" in line),
                          lines[-1] if lines else "Extractor returned an error")
         block = extractor_class(error, source=source)
+        network.outcome(platform, False)
         if block in RETRYABLE:
-            network.backoff(platform, attempt)
+            retry_after = re.search(r"(?i)retry[- ]after\s*[:=]?\s*(\d+)", error)
+            network.backoff(platform, attempt, retry_after[1] if retry_after else None, block_class=block)
             if attempt + 1 < attempts:
                 continue
         raise FetchError(diagnostic(error), block_class=block)
