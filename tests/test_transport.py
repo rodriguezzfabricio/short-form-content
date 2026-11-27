@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from shortform.core import config
-from shortform.network import BlockClass, FetchError, Network, requests
+from shortform.network import BlockClass, FetchError, Network, PlatformParked, requests
 from shortform.sources import yt_args
 
 
@@ -22,6 +22,8 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps({key.lower(): value for key, value in self.headers.items()}).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
+        if code == 429:
+            self.send_header('Retry-After', '240')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -71,7 +73,7 @@ class TransportTest(unittest.TestCase):
                 self.network.get(f'{self.base}/{code}', 'fetch', max_bytes=7)
             self.assertEqual(caught.exception.code, code)
             self.assertEqual(caught.exception.unavailable, code == 404)
-            self.assertEqual(caught.exception.block_class, BlockClass.DEAD_CONTENT if code == 404 else BlockClass.TLS_BLOCK)
+            self.assertEqual(caught.exception.block_class, BlockClass.DEAD_CONTENT if code == 404 else BlockClass.TRANSIENT)
 
     def test_redirects_strip_both_credential_headers(self):
         headers = {'Authorization': 'fixture-token', 'X-Goog-Api-Key': 'fixture-key'}
@@ -98,3 +100,10 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(data['http_classes'], {'2xx': 1, '3xx': 1})
         self.assertEqual(data['http_body_bytes'], len(body))
         self.assertGreaterEqual(data['http_latency_ms']['p95'], data['http_latency_ms']['p50'])
+
+    def test_http_429_manifest_and_parking(self):
+        with self.network.rung('tiktok', 'tiktok-page'), self.assertRaises(PlatformParked):
+            self.network.get(self.base + '/429', 'tiktok')
+        self.assertEqual(self.network.manifest.statuses, {'429': 1})
+        self.assertEqual(self.network.manifest.rate_limit_waits, [240])
+        self.assertEqual(self.network.manifest.rate_limit_parks, 1)

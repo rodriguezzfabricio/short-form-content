@@ -4,8 +4,9 @@ from functools import partial
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .core import timestamp
-from .features import analyze, probe_duration
+from .features import probe_duration
 from .ledger import SCHEMA
+from .media import analyze
 from .network import BlockClass, FetchError, PlatformParked, RETRYABLE, UNAVAILABLE, apify_token, diagnostic
 from .sources import Result, apify, instaloader, public_page, pullpush, reddit_json, reddit_oembed, video_oembed, yt_dlp
 from .youtube_api import YouTubeAPI, fields
@@ -161,12 +162,14 @@ def youtube_enrichment(group, settings, network):
     try:
         videos = api.videos(ids)
     except (FetchError, ValueError, KeyError, TypeError) as exc:
-        issues.append(f"videos.list: {diagnostic(exc)}")
+        issues.append({"source": "youtube-data-api", "message": f"videos.list: {diagnostic(exc)}",
+                       "block_class": getattr(exc, "block_class", BlockClass.EXTRACTOR_ROT)})
     if videos:
         try:
             channels = api.channels(row.get("snippet", {}).get("channelId") for row in videos.values())
         except (FetchError, ValueError, KeyError, TypeError) as exc:
-            issues.append(f"channels.list: {diagnostic(exc)}")
+            issues.append({"source": "youtube-data-api", "message": f"channels.list: {diagnostic(exc)}",
+                           "block_class": getattr(exc, "block_class", BlockClass.EXTRACTOR_ROT)})
     return videos, channels, issues
 
 
@@ -177,7 +180,7 @@ def harvest(group, settings, network, args):
         record, result, breadcrumbs = collect_local(item, settings, network, args)
         if item.platform == "youtube" and settings["auth"]["youtube_api_key"]:
             record["extractor_path"].append("youtube-data-api")
-            record["issues"].extend({"source": "youtube-data-api", "message": message} for message in api_issues)
+            record["issues"].extend(api_issues)
             video = videos.get(item.item_id)
             if video:
                 channel = channels.get(video.get("snippet", {}).get("channelId"), {})

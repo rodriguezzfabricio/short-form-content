@@ -10,9 +10,10 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from .core import config, identify
+from .collections import expand
+from .core import Collection, config, identify
 from .ledger import aggregates, connect, json_string, latest, time_series, upsert
-from .network import FetchError, Network, diagnostic
+from .network import FetchError, Network, PlatformParked, diagnostic
 from .pages import cleaned_page
 from .pipeline import schedule_group
 from .queue import claim, claim_apify, defer, drain_lock, enqueue, pending_count, recover_inflight
@@ -26,11 +27,12 @@ def arguments():
     parser = argparse.ArgumentParser(prog="sf")
     parser.add_argument("--config", help="TOML overrides (default config.local.toml if present)")
     commands = parser.add_subparsers(dest="command", required=True)
-    collect = commands.add_parser("harvest", help="Harvest one item or a batch as JSON Lines")
+    collect = commands.add_parser("harvest", help="Harvest items or expand a collection as JSON Lines")
     source = collect.add_mutually_exclusive_group()
     source.add_argument("url", nargs="?")
     source.add_argument("--batch", metavar="FILE", help="TXT or JSONL file of URLs")
     collect.add_argument("--dry-run", action="store_true", help="Print records without opening SQLite")
+    collect.add_argument("--limit", type=int, help="Cap items processed from a batch or collection")
     collect.add_argument("--transcribe", action="store_true", help="Extract word timings with Whisper")
     collect.add_argument("--features", action="store_true", help="Measure cuts, integrated LUFS, and silence")
     collect.add_argument("--keep-video", action="store_true", help="Save media only when explicitly requested")
@@ -58,9 +60,9 @@ def arguments():
     return parser.parse_args()
 
 
-def input_items(args):
+def input_urls(args):
     if args.url:
-        yield identify(args.url)
+        yield args.url, None
         return
     path = Path(args.batch).expanduser()
     jsonl = path.suffix.casefold() == ".jsonl"
@@ -74,9 +76,33 @@ def input_items(args):
                 url = value.get("url") if isinstance(value, dict) else value
                 if not isinstance(url, str):
                     raise ValueError("Expected a URL string or an object with a URL")
-                yield identify(url)
+                yield url, f"{path}:{line_number}"
             except (ValueError, TypeError) as exc:
-                yield f"{path}:{line_number}: {exc}"
+                yield exc, f"{path}:{line_number}"
+
+
+def input_items(args, settings, network, *, enqueue_all=False):
+    remaining = None if enqueue_all else args.limit
+    for value, position in input_urls(args):
+        try:
+            if isinstance(value, Exception):
+                raise value
+            source = identify(value)
+            if isinstance(source, Collection):
+                limit = remaining if remaining is not None else (args.limit or 50)
+                items = expand(source, settings, network, limit, browser=args.browser)
+            else:
+                items = (source,)
+            for item in items:
+                yield item
+                if remaining is not None:
+                    remaining -= 1
+                    if not remaining:
+                        return
+        except (FetchError, ValueError, TypeError, PlatformParked) as exc:
+            if position is None:
+                raise
+            yield f"{position}: {diagnostic(exc)}"
 
 
 def do_harvest(args, settings, network):
@@ -89,8 +115,8 @@ def do_harvest(args, settings, network):
             raise ValueError("--apify-max-usd must be a positive dollar amount")
         if args.dry_run:
             raise ValueError("--apify-max-usd requires a writable ledger")
-    if args.dry_run and args.keep_video:
-        raise ValueError("--dry-run cannot be combined with --keep-video")
+    if args.limit is not None and args.limit < 1:
+        raise ValueError("--limit must be positive")
     if args.dry_run and not (args.url or args.batch):
         raise ValueError("--dry-run requires a URL or --batch")
     database = settings["database"]
@@ -104,7 +130,7 @@ def do_harvest(args, settings, network):
 
     def valid_items():
         nonlocal code
-        for item in input_items(args):
+        for item in input_items(args, settings, network, enqueue_all=queued):
             if isinstance(item, str):
                 print(item, file=sys.stderr)
                 code = 1
@@ -118,7 +144,14 @@ def do_harvest(args, settings, network):
             if args.batch:
                 enqueue(conn, valid_items())
         items = iter(valid_items())
-        while group := claim(conn, size) if queued else list(islice(items, size)):
+        remaining_limit = args.limit
+        while remaining_limit is None or remaining_limit > 0:
+            chunk = size if remaining_limit is None else min(size, remaining_limit)
+            group = claim(conn, chunk) if queued else list(islice(items, chunk))
+            if not group:
+                break
+            if remaining_limit is not None:
+                remaining_limit -= len(group)
             for records, remaining, parked in schedule_group(group, settings, network, args, executor):
                 if parked:
                     if queued:

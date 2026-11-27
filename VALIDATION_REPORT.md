@@ -87,3 +87,37 @@ The example loader returned one complete latest feature row. The feature run fin
 ## Verification limits
 
 Reddit top-level comments and score were fixture-verified because the live public JSON route rejected anonymous access. Instagram's authenticated Instaloader route, live YouTube Data API requests, and Apify calls require credentials and were outside the keyless run. No implementation TODOs remain.
+
+## Transport hardening verification
+
+The checks below ran on November 26, 2026 local time. The work uses the unchanged base `config.toml`. Live write checks used a temporary ledger. A separate SQLite copy of the project ledger migrated from version 2 to 4 with all 11 existing observations preserved and `integrity_check` returning `ok`.
+
+| Step | Change and proof |
+| --- | --- |
+| 0 | Baseline commit `901cfc8` and `git check-ignore` verified the rollback point and all eight ignore patterns. The virtual environment has curl_cffi 0.17.0. |
+| 1 | `TransportTest` verified impersonation, certifi, the cap, status attributes, and header stripping across same- and cross-origin redirects. TikTok `7047596209028074758` and YouTube `IW8j1nNe5xk` matched their pre-change harvests on every field except `sampled_at` immediately after this step. |
+| 2 | `FailureTest` covered all eight classes, browser 403 retry, and the ledger migration. A restricted Reddit route persisted `login_wall`. |
+| 3 | `LadderTest` verified budgets, escalation, and the two-failure breaker. Live TikTok, YouTube, and Reddit oEmbed returned data. TikTok's test item had no standalone title. A dedicated Playwright profile enumerated Instagram posts. oEmbed thumbnails are present in harvest JSONL when available. |
+| 4 | `RedditTest` exercised OAuth grants, expiration, static fallback, and archive normalization. A live two-item harvest returned scores and comment counts of 14,483/470 and 16/0 from PullPush, about six seconds apart. Both set `lane=pullpush`. |
+
+| Step | Change and proof |
+| --- | --- |
+| 5 | `CookiesTest` verified jar isolation, age warnings, and mode 600. A live public YouTube harvest succeeded through `cookie-jar` with a header-only fixture jar. |
+| 6 | `GovernorTest` clocked a seven-second wait and verified that a 240-second window deferred two TikTok items while YouTube completed. A later live PullPush 429 deferred Reddit for 240 seconds. |
+| 7 | `TransportTest` verified manifest counts, bytes, latency, 429 waits, and credential exclusion. A live batch manifest reported two 200s and two 403s. |
+| 8 | `QueueTest` verified recovery, deferral, limited drain/resume, terminal skips, and duplicate paid claims. The live batch replay reported zero requests and emitted zero observations. Query verified both archive digests and retrieval timestamps. |
+| 9 | `MediaTest` observed HTTP ranges and zero audio requests on a cache hit. It verified a cut at 1.000 s. A live dry-run retained a 2.4 MB MKV and returned 185 words and six keyframe cuts. YouTube uploads, TikTok profiles, and Instagram profiles each yielded one live record with `--limit 1`. A mocked Apify timeout confirmed a 240-second deadline, the charge cap, and one POST across URL aliases. |
+
+### HTTP observations
+
+| Route | Plain curl | curl_cffi with Chrome or the stated live path |
+| --- | --- | --- |
+| Reddit permalink JSON | www 403. Old Reddit 302, then 200 on `/login/`. | www 403. Old Reddit 302, then 200 on `/login/`. The login page did not contain post JSON. |
+| PullPush comments and submissions | Comment 403, submission 403. | Comment 200. Submission 200 for both historical items in each batch. The newest-submissions probe returned 429 and parked Reddit for 240 seconds. |
+| oEmbed | TikTok 200 and YouTube 200. | TikTok 200, YouTube 200, Reddit 200. |
+| Retired Instagram `?__a=1&__d=dis` | 404. | 404. The rendered Instagram item page also exposed no matching video payload. The Instagram profile page independently exposed a harvestable item. |
+| Other measured routes | Reddit RSS probe 404. | Reddit RSS probe 404 and the new-posts page returned a 200 shell with zero post nodes. Apify's read-only actor metadata returned 200. The YouTube creators vanity URL returned 303 → 200 to `/ytcreators` without a channel ID. `@mkbhd` returned 200 and its uploads playlist expanded successfully. |
+
+PullPush's retrieval timestamp describes the archive request. The latest-post probe reached a rate limit, so fresh-post coverage remains unverified. Live credentialed Reddit OAuth, authenticated cookie jars, and the Instaloader session were not exercised. The Apify POST was tested with fixtures and incurred no charge. Proxy transport stays unset. The successful media checks emitted the macOS OpenCV/PyAV duplicate-class warning.
+
+`.venv/bin/python -m unittest discover -s tests -v` passed all 26 tests. `.venv/bin/python -m pip check` and `git diff --check` exited 0.

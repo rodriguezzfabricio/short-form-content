@@ -9,7 +9,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
@@ -49,7 +49,7 @@ def login_url(url):
 def http_class(code, url="", *, headers=None, body=b"", authenticated=False, redirected=False):
     headers = headers or {}
     sample = body[:65536].lower()
-    if code == 429 or b"does not provide free scraping resources for agents" in sample:
+    if code == 429 or (code == 403 and b"does not provide free scraping resources for agents" in sample):
         return BlockClass.RATE_LIMITED
     if headers.get("cf-mitigated") == "challenge" or (code in {403, 503} and any(
         marker in sample for marker in (b"/cdn-cgi/challenge-platform/", b'id="challenge-form"',
@@ -61,13 +61,13 @@ def http_class(code, url="", *, headers=None, body=b"", authenticated=False, red
                                         b"unavailable in your country", b"geo-restricted")
     )):
         return BlockClass.GEO_BLOCK
-    if (redirected and login_url(url)) or (code == 403 and (login_url(url) or authenticated or
-            (urlsplit(url).hostname or "").endswith(".reddit.com") and urlsplit(url).path.endswith(".json"))):
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    reddit_json = (host == "reddit.com" or host.endswith(".reddit.com")) and parsed.path.endswith(".json")
+    if (redirected and login_url(url)) or (code == 403 and (login_url(url) or authenticated or reddit_json)):
         return BlockClass.LOGIN_WALL
     if code in {401, 404, 410}:
         return BlockClass.DEAD_CONTENT
-    if code == 403:
-        return BlockClass.TLS_BLOCK
     return BlockClass.TRANSIENT
 
 
@@ -157,7 +157,10 @@ class Network:
 
     def reserve_apify(self, limit, item):
         with self.state_lock:
-            amount = Decimal(str(limit)) if limit is not None else self.apify_remaining
+            try:
+                amount = Decimal(str(limit)) if limit is not None else self.apify_remaining
+            except InvalidOperation:
+                raise FetchError("Apify max_charge_usd must be a dollar amount") from None
             if not amount.is_finite() or not 0 < amount <= self.apify_remaining:
                 raise FetchError("Apify run has insufficient spend budget")
             if not item.item_id or self.apify_claim is None:

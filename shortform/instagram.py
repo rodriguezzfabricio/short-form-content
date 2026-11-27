@@ -2,6 +2,7 @@
 import argparse
 from datetime import timezone
 import http.cookiejar
+from itertools import islice
 import json
 import sys
 
@@ -21,6 +22,8 @@ def main():
     parser.add_argument("--username")
     parser.add_argument("--session")
     parser.add_argument("--cookies")
+    parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--limit", type=int, default=50)
     args = parser.parse_args()
     loader = instaloader.Instaloader(quiet=True, max_connection_attempts=1, request_timeout=15)
     if args.session:
@@ -32,6 +35,13 @@ def main():
                    if cookie.domain.lstrip(".") in {"instagram.com", "www.instagram.com"}}
         if cookies.get("sessionid"):
             loader.context.load_session(args.username or "", cookies)
+    if args.profile:
+        if not loader.context.is_logged_in:
+            raise ValueError("Instagram profile expansion requires an Instagram session")
+        profile = instaloader.Profile.from_username(loader.context, args.shortcode)
+        print(json.dumps({"urls": [f"https://www.instagram.com/p/{post.shortcode}/"
+                                   for post in islice(profile.get_posts(), args.limit)]}))
+        return
     post = instaloader.Post.from_shortcode(loader.context, args.shortcode)
     if post.shortcode != args.shortcode:
         raise ValueError("Instagram resolved to a different shortcode")

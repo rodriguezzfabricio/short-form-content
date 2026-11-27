@@ -44,16 +44,20 @@ class YouTubeAPI:
         rows = self.request("channels", part="contentDetails", **{key: channel}).get("items", [])
         if not rows:
             return
-        playlist = rows[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        yield from self.playlist(rows[0]["contentDetails"]["relatedPlaylists"]["uploads"], limit)
+
+    def playlist(self, playlist_id, limit):
         params = {}
         while limit > 0:
-            data = self.request("playlistItems", part="contentDetails", playlistId=playlist,
+            data = self.request("playlistItems", part="contentDetails", playlistId=playlist_id,
                                 maxResults=min(limit, 50), **params)
             for row in data.get("items", []):
                 video_id = row.get("contentDetails", {}).get("videoId")
                 if video_id:
                     yield f"https://www.youtube.com/watch?v={video_id}"
                     limit -= 1
+                    if not limit:
+                        return
             if not data.get("nextPageToken"):
                 break
             params["pageToken"] = data["nextPageToken"]

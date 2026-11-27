@@ -1,13 +1,19 @@
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from shortform.core import identify
+from shortform.__main__ import do_harvest
+from shortform.core import config, identify
 from shortform.ledger import connect, latest, upsert
-from shortform.network import BlockClass, PlatformParked
-from shortform.pipeline import build_record
+from shortform.network import BlockClass, Network, PlatformParked
+from shortform.pipeline import Rung, build_record
 from shortform.queue import claim, claim_apify, defer, drain_lock, enqueue, recover_inflight
+from shortform.sources import Result
 
 
 class QueueTest(unittest.TestCase):
@@ -57,3 +63,21 @@ class QueueTest(unittest.TestCase):
         self.assertTrue(claim_apify(self.path, self.first))
         self.assertFalse(claim_apify(self.path, alias))
         self.assertTrue(claim_apify(self.path, self.second))
+
+    def test_batch_limit_drains_one_and_resumes_next_item(self):
+        batch = self.path.parent / 'urls.txt'
+        batch.write_text(f'{self.first.url}\n{self.second.url}\n')
+        settings = config()
+        settings['database'] = self.path
+        args = SimpleNamespace(url=None, batch=str(batch), limit=1, apify_max_usd=None,
+                               dry_run=False, keep_video=False, transcribe=False, features=False, browser=False)
+        rung = Rung('fixture', lambda *args: Result({'title': 'Fixture'}))
+        with patch('shortform.pipeline.local_sources', return_value=[rung]), redirect_stdout(io.StringIO()):
+            self.assertEqual(do_harvest(args, settings, Network(settings)), 0)
+            with connect(self.path) as conn:
+                states = {row['platform']: row['state'] for row in conn.execute('SELECT * FROM queue')}
+            self.assertEqual(states, {'youtube': 'done', 'reddit': 'pending'})
+            args.batch = args.limit = None
+            self.assertEqual(do_harvest(args, settings, Network(settings)), 0)
+        with connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM queue WHERE state = 'done'").fetchone()[0], 2)

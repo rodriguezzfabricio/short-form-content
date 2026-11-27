@@ -64,7 +64,13 @@ def acquire(auth, network):
             raise ValueError('Configure a Reddit client secret, installed_client grant, or refresh token')
         credentials = b64encode(f"{client}:{auth['reddit_client_secret']}".encode()).decode()
         started = time.time()
-        raw, _ = network.json(TOKEN_URL, 'reddit_oauth', headers={'Authorization': f'Basic {credentials}'}, form=form)
+        try:
+            raw, _ = network.json(TOKEN_URL, 'reddit_oauth', headers={'Authorization': f'Basic {credentials}'}, form=form)
+        except FetchError as exc:
+            if exc.code == 401:
+                raise FetchError('Reddit OAuth rejected the client credentials', code=401,
+                                 block_class=BlockClass.LOGIN_WALL) from None
+            raise
         if not isinstance(raw, dict) or not isinstance(raw.get('access_token'), str) or not raw['access_token']:
             raise FetchError('Reddit OAuth did not issue an access token', block_class=BlockClass.LOGIN_WALL)
         lifetime = raw.get('expires_in')

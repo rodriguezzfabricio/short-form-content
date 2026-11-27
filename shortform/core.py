@@ -26,6 +26,7 @@ def config(path=None):
     settings["browser"].setdefault("profile_dir", "")
     settings["auth"].setdefault("cookie_jars", {})
     settings["auth"].setdefault("cookie_max_age_days", 30)
+    settings["media"].setdefault("audio_cache_hours", 24)
     settings["rate_seconds"].setdefault("pullpush", 4.5)
     for key, default in {"reddit_client_id": "", "reddit_client_secret": "", "reddit_refresh_token": "",
                          "reddit_grant": "client_credentials", "reddit_session": "reddit.session"}.items():
@@ -46,6 +47,9 @@ def config(path=None):
     ceiling = settings["net"].setdefault("retry_wait_ceiling_seconds", settings["retry"]["max_seconds"])
     if type(ceiling) not in {int, float} or not math.isfinite(ceiling) or ceiling < 0:
         raise ValueError("net.retry_wait_ceiling_seconds must be finite and nonnegative")
+    cache_hours = settings["media"]["audio_cache_hours"]
+    if type(cache_hours) not in {int, float} or not math.isfinite(cache_hours) or cache_hours <= 0:
+        raise ValueError("media.audio_cache_hours must be finite and positive")
     if settings["browser"]["profile_dir"]:
         settings["browser"]["profile_dir"] = str(
             (override.parent / Path(settings["browser"]["profile_dir"]).expanduser()).resolve())
@@ -113,6 +117,14 @@ class Item:
         return f"id:{self.item_id}" if self.item_id else f"url:{self.url}"
 
 
+@dataclass(frozen=True)
+class Collection:
+    platform: str
+    kind: str
+    identifier: str
+    url: str
+
+
 def identify(url):
     url = url.strip()
     parsed = urlsplit(url)
@@ -126,6 +138,14 @@ def identify(url):
         if value and re.fullmatch(r"[\w-]{11}", value, re.ASCII):
             canonical = f"https://www.youtube.com/{'shorts/' if path.startswith('/shorts/') else 'watch?v='}{value}"
             return Item("youtube", value, canonical, url)
+        playlist = parse_qs(parsed.query).get("list", [""])[0]
+        if path == "/playlist" and re.fullmatch(r"[\w-]+", playlist, re.ASCII):
+            return Collection("youtube", "playlist", playlist, f"https://www.youtube.com/playlist?list={playlist}")
+        channel = re.fullmatch(r"/(@[\w.-]+|channel/UC[\w-]+|(?:c|user)/[\w.-]+)(?:/(?:videos|shorts|streams))?",
+                               path, re.ASCII)
+        if channel:
+            name = channel[1].removeprefix("channel/")
+            return Collection("youtube", "uploads", name, f"https://www.youtube.com/{channel[1]}")
     elif host == "tiktok.com" or host.endswith(".tiktok.com") or host in {"tiktokv.com", "www.tiktokv.com"}:
         match = re.fullmatch(r"/(?:@([\w.-]*)|share)/(video|photo)/(\d+)", path)
         if match:
@@ -133,6 +153,8 @@ def identify(url):
             return Item("tiktok", match[3], f"https://www.tiktok.com/{handle}/{match[2]}/{match[3]}", url)
         if (host in {"vm.tiktok.com", "vt.tiktok.com"} or path.startswith("/t/")) and path:
             return Item("tiktok", None, urlunsplit(("https", host, parsed.path, "", "")), url)
+        if profile := re.fullmatch(r"/@([\w.-]+)", path, re.ASCII):
+            return Collection("tiktok", "profile", profile[1], f"https://www.tiktok.com/@{profile[1]}")
     elif host in {"instagram.com", "www.instagram.com", "m.instagram.com"}:
         match = re.fullmatch(r"/(?:[\w.]+/)?(reels?|p|tv)/([\w-]+)(?:/embed)?", path, re.ASCII)
         if match:
@@ -140,6 +162,10 @@ def identify(url):
             return Item("instagram", match[2], f"https://www.instagram.com/{kind}/{match[2]}/", url)
         if re.fullmatch(r"/share/(?:reel/|p/)?[\w-]+", path, re.ASCII):
             return Item("instagram", None, urlunsplit(("https", "www.instagram.com", parsed.path, "", "")), url)
+        if profile := re.fullmatch(r"/([\w.]+)(?:/reels)?", path, re.ASCII):
+            name = profile[1].lower()
+            if name not in {"accounts", "about", "developer", "direct", "explore", "p", "reel", "reels", "stories", "tv"}:
+                return Collection("instagram", "profile", name, f"https://www.instagram.com/{name}/")
     elif host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
         path = path.removesuffix(".json")
         match = re.search(r"(?:^|/)comments/([a-zA-Z0-9]+)(?:/([^/]+))?", path)
@@ -152,7 +178,7 @@ def identify(url):
             return Item("reddit", path[1:], f"https://www.reddit.com/comments{path}/", url)
         if re.fullmatch(r"/r/[\w]+/s/[\w-]+", path):
             return Item("reddit", None, f"https://www.reddit.com{path}", url)
-    raise ValueError("Expected a YouTube, TikTok, Instagram, or Reddit item URL")
+    raise ValueError("Expected a supported item, channel, playlist, or profile URL")
 
 
 def timestamp(value=None, *, now=False):

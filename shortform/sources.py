@@ -6,7 +6,7 @@ import re
 import subprocess
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
-from .core import COUNTS, TEXT, hashtags, identify, number, string, timestamp
+from .core import COUNTS, TEXT, Item, hashtags, identify, number, string, timestamp
 from .network import BlockClass, FetchError, RETRYABLE, apify_token, diagnostic, login_url
 from .pages import assigned_json, html_tree, page_data, script_json
 from .reddit_auth import reddit_token
@@ -53,7 +53,7 @@ def detected_identity(item, url=None, item_id=None):
     if url:
         try:
             identified = identify(url)
-            if (identified.platform == item.platform and identified.item_id
+            if (isinstance(identified, Item) and identified.platform == item.platform and identified.item_id
                     and (not item.item_id or item.item_id == identified.item_id)):
                 if item.platform == "youtube" and "/shorts/" in item.url:
                     return {"item_id": identified.item_id, "canonical_url": item.url}
@@ -63,10 +63,10 @@ def detected_identity(item, url=None, item_id=None):
     return {"item_id": item.item_id or item_id}
 
 
-def yt_args(settings, platform, *, cookies=False, retries=1):
+def yt_args(settings, platform, *, cookies=False, retries=1, playlist=False):
     auth = settings["auth"]
     args = [
-        settings["bin"]["yt_dlp"], "--ignore-config", "--no-playlist", "--no-cache-dir",
+        settings["bin"]["yt_dlp"], "--ignore-config", "--yes-playlist" if playlist else "--no-playlist", "--no-cache-dir",
         "--impersonate", "chrome",
         "--js-runtimes", f'deno:{settings["bin"]["deno"]}', "--socket-timeout", str(settings["http_timeout"]),
         "--retries", str(retries), "--extractor-retries", str(retries), "--retry-sleep", "http:exp=2:10",
@@ -214,7 +214,7 @@ def reddit_json(item, settings, network):
             item = identify(final)
         except ValueError:
             raise FetchError("Reddit share URL did not resolve to an accessible post", unavailable=True) from None
-        if not item.item_id:
+        if not isinstance(item, Item) or not item.item_id:
             raise FetchError("Reddit share URL did not resolve to a post")
     parsed = urlsplit(item.url)
     subreddit = re.match(r"/r/([\w]+)(?:/|$)", parsed.path)
@@ -413,9 +413,8 @@ def apify(item, settings, network):
     metadata, _ = network.json(base, "apify", headers=headers)
     prices = metadata["data"].get("pricingInfos", [])
     now = timestamp(now=True)
-    current = max((price for price in prices if (price.get("startedAt") or "") <= now
-                   and (price.get("notifiedAboutFutureChangeAt") or price.get("startedAt") or "") <= now),
-                  key=lambda price: price.get("startedAt") or "", default={})
+    current = max((price for price in prices if price.get("startedAt") and price["startedAt"] <= now),
+                  key=lambda price: price["startedAt"], default={})
     if (current.get("pricingModel") != "PAY_PER_EVENT" or current.get("isPPEPlatformUsagePaidByUser")
             or metadata["data"].get("actorType") == "SERVER"):
         raise FetchError("Apify actor pricing does not support the configured spend cap")
@@ -434,8 +433,9 @@ def apify(item, settings, network):
         if item.platform == "reddit":
             raw_id = raw_id.removeprefix("t3_")
         try:
-            matched_url = bool(url and identify(url).platform == item.platform
-                               and identify(url).item_id == identity.get("item_id") and identity.get("item_id"))
+            identified = identify(url) if url else None
+            matched_url = (isinstance(identified, Item) and identified.platform == item.platform
+                           and identified.item_id and identified.item_id == identity.get("item_id"))
         except ValueError:
             matched_url = False
         if not matched_url and not (item.item_id and raw_id == item.item_id):

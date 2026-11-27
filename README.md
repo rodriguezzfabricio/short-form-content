@@ -1,6 +1,6 @@
 # Short-form content research
 
-`./sf harvest URL` collects public item metadata and appends a timestamped sample to the WAL-mode SQLite ledger at `ledger.sqlite3`. It supports YouTube Shorts, TikTok videos, Instagram Reels, and Reddit posts. Every recognized item yields a JSON record. The pipeline records `unavailable` for an access restriction or confirmed missing item and `failed` for other extraction failures.
+`./sf harvest URL` collects public item metadata and appends a timestamped sample to the WAL-mode SQLite ledger at `ledger.sqlite3`. It supports YouTube Shorts, TikTok videos, Instagram Reels, and Reddit posts. Completed items emit JSON Lines. Items deferred by a retry window remain queued. The pipeline records `unavailable` for an access restriction or confirmed missing item and `failed` for other extraction failures.
 
 ## Setup on an Apple Silicon Mac
 
@@ -48,20 +48,22 @@
 
 A TXT file takes one URL per line. Blank lines and lines starting with `#` are ignored. A JSONL file takes one URL string or one object such as `{"url":"https://www.instagram.com/reel/Chunk8-jurw/"}` per line. Blank lines are allowed. Invalid lines report their line number and the remaining items still run. Exit 0 indicates success, 1 indicates at least one failed or unavailable item, invalid batch line, or requested feature that could not run, and 2 indicates a command or configuration error. SQLite and JSON Lines preserve successful samples from a mixed batch. Dry run leaves the ledger unopened.
 
-`--transcribe` decodes a temporary 16 kHz mono WAV and emits language, transcript text, and per-word seconds. `--features` measures integrated EBU R128 LUFS with FFmpeg, derives silence from `silencedetect` and ffprobe duration, and sends video frames directly from FFmpeg to PySceneDetect. The silence threshold is −35 dB for 0.25 seconds by default. The speech ratio is the non-silent fraction, which includes music and background sound. Cut positions are measured on the configurable 25 fps grid. The media cap defaults to 300 seconds. Audio is removed at the end of each item and video frames are processed in memory. `--keep-video` explicitly saves a remuxed MKV in `media/`.
+`--transcribe` emits language, transcript text, and per-word seconds from a temporary 16 kHz mono WAV. `--features` measures integrated EBU R128 LUFS and silence with FFmpeg. The speech ratio is the non-silent fraction, which includes music and background sound. The keyframe-only scene pass reports source timestamps and can miss cuts between keyframes. The media cap defaults to 300 seconds. Decoded audio is shared by both stages and cached for 24 hours under `media/.audio-cache/`. `--keep-video` saves a remuxed MKV in `media/` and works with `--dry-run`.
+
+`./sf harvest --dry-run --limit 5 'https://www.youtube.com/@mkbhd'` expands the channel's uploads playlist. Harvest also accepts a YouTube playlist, TikTok profile, or Instagram profile. Instagram profile expansion uses a configured session, cookie jar, or `--browser`. Each collection defaults to 50 items. `--limit` caps bulk items processed in the invocation.
 
 ## Sources and credentials
 
 | Platform | Local extraction order and optional enrichment |
 | --- | --- |
-| YouTube | yt-dlp, then public watch-page metadata if needed. With a key, `videos.list` and `channels.list` batch up to 50 IDs for official metrics. |
-| TikTok | yt-dlp, then public embedded page JSON for gaps, including follower counts. The public page can also be rendered with `--browser`. |
-| Instagram | yt-dlp, then Instaloader for missing Reel fields or failed extraction, then optionally rendered-page metadata. ffprobe supplies duration if metadata has a usable media stream without duration. |
-| Reddit | Public permalink `/.json`, then yt-dlp, then optionally the rendered post page, then Reddit's public oEmbed. oEmbed exposes a verified permalink, title, author, and subreddit. |
+| YouTube | yt-dlp, then oEmbed for missing display metadata and the public watch page for media gaps. With a key, `videos.list` and `channels.list` batch up to 50 IDs for official metrics. |
+| TikTok | yt-dlp, then oEmbed for missing display metadata and public embedded page JSON for gaps such as follower counts. The public page can also be rendered with `--browser`. |
+| Instagram | yt-dlp, then a matching cookie jar or configured Instaloader session, then optional rendered-page metadata. ffprobe supplies duration if metadata has a usable media stream without duration. |
+| Reddit | Live permalink JSON, then the PullPush archive, yt-dlp, oEmbed breadcrumbs, and the optional rendered post page. |
 
 After local extractors and optional official YouTube enrichment fail to produce a record, the pipeline can run the configured Apify actor with `APIFY_TOKEN` and `--apify-max-usd`. Actor inputs are in `config.toml`. Requests target one item. A POST is submitted once to avoid paying for duplicate actor runs. Free use depends on the Apify account's available credit. Actor responses are matched to the requested permalink or ID.
 
-The extractor uses sequential requests and per-service minimum intervals. Reddit uses six seconds between requests in an invocation, including retries and oEmbed. HTTP 429 and transient server errors use exponential backoff and honor `Retry-After`. Run one harvest process at a time for consistent pacing. Browser mode can generate multiple subresource requests per navigation.
+Per-service pacing applies across each run. Live Reddit uses a six-second floor and PullPush uses a separate 4.5-second floor. Browser mode can generate multiple subresource requests per navigation.
 
 - **YouTube.** In Google Cloud Console, enable YouTube Data API v3 and create an API key restricted to that API. Put it in `auth.youtube_api_key`. With that slot blank, yt-dlp supplies the available fields. `./sf youtube-uploads @jameshoffmann --limit 25` prints the latest channel upload URLs. The uploads playlist can contain both Shorts and long-form video. [Google YouTube Data API setup](https://developers.google.com/youtube/v3/getting-started)
 - **Reddit.** `./sf reddit-about videos` uses `/r/videos/about.json`. For authorized API access, set a Reddit OAuth bearer token and a descriptive user agent in `[auth]`. A permalink listing contains top-level comments when Reddit exposes them. The parser keeps up to the configured listing limit, caps each body at 2,000 characters, and flags each truncated body. Replies, placeholders, and removed/deleted bodies are excluded. Reddit score has its own signed column. [Reddit API reference](https://www.reddit.com/dev/api/)
@@ -95,7 +97,7 @@ Local commands also work independently of a DSH session.
 
 ## Ledger and schema
 
-`observations` is the only application table. `PRAGMA user_version` tracks migrations, which add fields with `ALTER TABLE`. The primary key is `(platform, item_key, sampled_at)`. A retry with the same key and timestamp upserts the same row. A new harvest has a new UTC timestamp and adds a sample. A share link that never resolves uses its URL as the item key and has a null item ID.
+`observations` stores samples. The `queue` and `apify_calls` tables track resumable work and paid item claims. `PRAGMA user_version` tracks additive migrations. Version 3 adds transport fields and version 4 adds archive digests and queue state. The primary key is `(platform, item_key, sampled_at)`. A retry with the same key and timestamp upserts the same row. A new harvest has a new UTC timestamp and adds a sample. A share link that never resolves uses its URL as the item key and has a null item ID.
 
 | Group | Columns |
 | --- | --- |
@@ -110,7 +112,7 @@ Timestamp fields are UTC ISO-8601. A date-only publication source produces a nul
 ### Transport overrides
 
 Set these in `config.local.toml` when needed. The default HTTP rotation uses Chrome,
-Safari, and Firefox. Each eligible fallback gets up to two attempts by default.
+Safari, and Firefox. PullPush uses Chrome when Chrome is in the configured set. Each eligible fallback gets up to two attempts by default.
 Breadcrumbs and Apify get one. A rung stops for the run after two failures of the
 same class on its platform.
 
@@ -137,7 +139,7 @@ Apify requires both `APIFY_TOKEN` and `--apify-max-usd`. The client reserves the
 whole cap for one call by default, or a smaller `max_charge_usd` per actor under
 `[apify.<platform>]`. It only starts pay-per-event actors whose platform usage
 is included in event pricing, using Apify's charge limit on the POST. The client
-waits up to 240 seconds for a synchronous result.
+waits up to 240 seconds for a synchronous result. [Apify pricing and run options](https://docs.apify.com/api/v2/actor-run-sync-get-dataset-items-post).
 
 ### Reddit archive and OAuth
 
@@ -202,6 +204,7 @@ percentiles. HTTP measurements cover curl transfers, including redirects.
 ### Resuming a batch
 
 `./sf harvest --batch urls.txt` queues the input and drains ready items.
+With `--limit`, the batch still queues its item URLs and drains only the requested number.
 `./sf harvest` resumes the queue in the configured ledger. Completed and
 blocked entries are skipped. Deferred entries stay pending until the server's
 retry window ends, and interrupted claims are recovered on the next drain.
