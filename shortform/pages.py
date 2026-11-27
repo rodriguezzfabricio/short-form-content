@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import json
 from urllib.parse import urlsplit
 
-from .network import FetchError, diagnostic
+from .network import BlockClass, FetchError, diagnostic, http_class, transport_class
 
 def web_url(url):
     parsed = urlsplit(url)
@@ -39,23 +39,25 @@ def browser_fetch(settings, url, endpoint=""):
     try:
         with browser_tab(settings, endpoint) as (page, timeout):
             response = page.goto(web_url(url), wait_until="domcontentloaded", timeout=timeout)
-            content_type = response.headers.get("content-type", "") if response else ""
-            if "json" in content_type:
-                return response.body(), page.url, "application/json"
+            headers = response.headers if response else {}
+            code = response.status if response else 0
+            block = http_class(code, page.url, headers=headers, redirected=page.url != url)
             challenge = (
                 'form#challenge-form, #challenge-running, script[src*="/cdn-cgi/challenge-platform/"]'
             )
-            if (response and response.headers.get("cf-mitigated") == "challenge") or page.locator(challenge).count():
+            if block == BlockClass.JS_CHALLENGE or page.locator(challenge).count():
                 try:
                     page.wait_for_function(
                         "selector => !document.querySelector(selector) && document.readyState !== 'loading'",
                         arg=challenge, timeout=timeout,
                     )
                 except TimeoutError:
-                    raise FetchError("Browser verification remained active", unavailable=True) from None
-            elif response and response.status >= 400:
-                raise FetchError(f"Browser HTTP {response.status}", code=response.status,
-                                 unavailable=response.status in {401, 403, 404, 410, 451})
+                    raise FetchError("Browser verification remained active", code=code,
+                                     block_class=BlockClass.JS_CHALLENGE) from None
+            elif code >= 400 or block == BlockClass.LOGIN_WALL:
+                raise FetchError(f"Browser HTTP {code}", code=code, block_class=block)
+            if "json" in headers.get("content-type", ""):
+                return response.body(), page.url, "application/json"
             if urlsplit(url).hostname in {"www.reddit.com", "reddit.com"}:
                 try:
                     page.locator("shreddit-post").first.wait_for(state="attached", timeout=min(6000, timeout))
@@ -63,7 +65,8 @@ def browser_fetch(settings, url, endpoint=""):
                     pass
             return page.content().encode(), page.url, "text/html"
     except Error as exc:
-        raise FetchError(f"Playwright: {diagnostic(str(exc).splitlines()[0])}") from None
+        raise FetchError(f"Playwright: {diagnostic(str(exc).splitlines()[0])}",
+                         block_class=transport_class(exc)) from None
 
 
 def page_data(network, settings, url, *, service="fetch", browser=False, endpoint=""):
@@ -75,7 +78,7 @@ def page_data(network, settings, url, *, service="fetch", browser=False, endpoin
             try:
                 return browser_fetch(settings, url, endpoint)
             except FetchError as exc:
-                if exc.code not in {429, 500, 502, 503, 504}:
+                if exc.code not in {403, 429, 500, 502, 503, 504}:
                     raise
                 network.backoff(service, attempt)
                 if attempt + 1 == attempts:

@@ -6,7 +6,7 @@ import subprocess
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from .core import COUNTS, TEXT, hashtags, identify, number, string, timestamp
-from .network import FetchError, apify_token, diagnostic
+from .network import BlockClass, FetchError, RETRYABLE, apify_token, diagnostic, login_url
 from .pages import assigned_json, html_tree, page_data, script_json
 
 
@@ -76,6 +76,24 @@ def yt_args(settings, platform):
     return args
 
 
+def extractor_class(error, *, source):
+    if re.search(r"(?i)\b429\b|rate.?limit|too many requests", error):
+        return BlockClass.RATE_LIMITED
+    if re.search(r"(?i)timed? out|HTTP (?:error )?5\d\d", error):
+        return BlockClass.TRANSIENT
+    if re.search(r"(?i)geo.restrict|not available in your (?:country|region)|HTTP (?:error )?451", error):
+        return BlockClass.GEO_BLOCK
+    if re.search(r"(?i)\bdeleted\b|\bremoved\b|does not exist|HTTP (?:error )?(?:401|404|410)", error):
+        return BlockClass.DEAD_CONTENT
+    if re.search(r"(?i)\b(?:SSL|TLS)\b|connection reset", error):
+        return BlockClass.TLS_BLOCK
+    if source == "yt-dlp":
+        return BlockClass.EXTRACTOR_ROT
+    if re.search(r"(?i)private|login|log in|sign in|authentication|HTTP (?:error )?403", error):
+        return BlockClass.LOGIN_WALL
+    return BlockClass.EXTRACTOR_ROT
+
+
 def subprocess_json(argv, settings, network, platform, *, source):
     attempts = settings["retry"]["attempts"]
     for attempt in range(attempts):
@@ -85,25 +103,23 @@ def subprocess_json(argv, settings, network, platform, *, source):
         except subprocess.TimeoutExpired:
             error = "Extractor timed out"
         except OSError as exc:
-            raise FetchError(f"{source}: {diagnostic(exc)}") from None
+            raise FetchError(f"{source}: {diagnostic(exc)}", block_class=BlockClass.EXTRACTOR_ROT) from None
         else:
             if response.returncode == 0:
                 try:
                     return json.loads(response.stdout)
                 except ValueError:
-                    raise FetchError("Extractor did not return a JSON record") from None
+                    raise FetchError("Extractor did not return a JSON record",
+                                     block_class=BlockClass.EXTRACTOR_ROT) from None
             lines = response.stderr.strip().splitlines()
             error = next((line for line in reversed(lines) if "ERROR:" in line),
                          lines[-1] if lines else "Extractor returned an error")
-        unavailable = bool(re.search(
-            r"(?i)private|deleted|removed|unavailable|login.required|log in|login to|sign in|authentication"
-            r"|not available|not exist|restricted|HTTP (?:error )?(?:401|403|404|410|451)", error,
-        ))
-        if not unavailable and re.search(r"(?i)429|timed out|(?:HTTP (?:error )?5\d\d)|rate.?limit", error):
+        block = extractor_class(error, source=source)
+        if block in RETRYABLE:
             network.backoff(platform, attempt)
             if attempt + 1 < attempts:
                 continue
-        raise FetchError(diagnostic(error), unavailable=unavailable)
+        raise FetchError(diagnostic(error), block_class=block)
 
 
 def yt_dlp(item, settings, network):
@@ -114,17 +130,18 @@ def yt_dlp(item, settings, network):
                           settings, network, item.platform, source="yt-dlp")
     availability = raw.get("availability")
     if availability in {"private", "needs_auth", "subscriber_only", "premium_only"}:
-        raise FetchError(f"yt-dlp availability is {availability}", unavailable=True)
+        raise FetchError(f"yt-dlp availability is {availability}", block_class=BlockClass.EXTRACTOR_ROT)
     if item.platform == "reddit" and raw.get("extractor_key") != "Reddit":
-        raise FetchError("yt-dlp resolved external media without Reddit post metadata")
+        raise FetchError("yt-dlp resolved external media without Reddit post metadata",
+                         block_class=BlockClass.EXTRACTOR_ROT)
     if item.platform == "reddit":
         post_id = raw.get("display_id") or (item.item_id if str(raw.get("id")) == item.item_id else None)
     else:
         post_id = str(raw["id"]) if raw.get("id") is not None else None
     if item.item_id and post_id and str(post_id) != item.item_id:
-        raise FetchError("yt-dlp returned a different item ID")
+        raise FetchError("yt-dlp returned a different item ID", block_class=BlockClass.EXTRACTOR_ROT)
     if not (post_id and any(raw.get(key) is not None for key in ("timestamp", "title", "view_count", "formats"))):
-        raise FetchError("yt-dlp returned no usable item metadata")
+        raise FetchError("yt-dlp returned no usable item metadata", block_class=BlockClass.EXTRACTOR_ROT)
     caption = string(raw.get("description"))
     handle = raw.get("uploader_id")
     title = first(raw.get("alt_title"), raw.get("title"))
@@ -249,8 +266,10 @@ def tiktok_page(item, body, final):
         resolved = detected_identity(item, final).get("item_id")
         post = entries.get(resolved)
     if not post or (item.item_id and str(post.get("id")) != item.item_id):
+        block = (BlockClass.DEAD_CONTENT if detail.get("statusCode") in {10216, 10222, 10231, 10235}
+                 else BlockClass.EXTRACTOR_ROT)
         raise FetchError("TikTok page exposed no matching video payload",
-                         unavailable=detail.get("statusCode") in {10216, 10222, 10231, 10235})
+                         block_class=block)
     stats, author = post.get("stats") or post.get("statsV2") or {}, post.get("author") or {}
     author_stats, video = post.get("authorStats") or {}, post.get("video") or {}
     caption = string(post.get("desc"))
@@ -272,9 +291,9 @@ def youtube_page(item, body, final):
     data = assigned_json(body, "ytInitialPlayerResponse =")
     detail, micro = data.get("videoDetails") or {}, (data.get("microformat") or {}).get("playerMicroformatRenderer", {})
     if detail.get("videoId") != item.item_id:
-        playability = data.get("playabilityStatus") or {}
-        raise FetchError("YouTube page exposed no matching video details",
-                         unavailable=playability.get("status") in {"UNPLAYABLE", "LOGIN_REQUIRED", "ERROR"})
+        playability = (data.get("playabilityStatus") or {}).get("status")
+        block = BlockClass.LOGIN_WALL if playability == "LOGIN_REQUIRED" else BlockClass.EXTRACTOR_ROT
+        raise FetchError("YouTube page exposed no matching video details", block_class=block)
     caption, title = string(detail.get("shortDescription")), detail.get("title")
     streaming = data.get("streamingData") or {}
     formats = [fmt for key in ("formats", "adaptiveFormats") for fmt in streaming.get(key, [])
@@ -304,8 +323,10 @@ def reddit_page(item, body, final):
     posts = tree.xpath("//shreddit-post")
     post = next((post for post in posts if not target or post.get("id") == target), None)
     if post is None:
-        raise FetchError("Reddit page exposed no matching post metadata",
-                         unavailable="login" in urlsplit(final).path or any(marker in body.lower() for marker in (b"blocked by network security", b"prove your humanity")))
+        block = BlockClass.LOGIN_WALL if login_url(final) else BlockClass.EXTRACTOR_ROT
+        if b"prove your humanity" in body.lower():
+            block = BlockClass.JS_CHALLENGE
+        raise FetchError("Reddit page exposed no matching post metadata", block_class=block)
     comments = []
     for node in tree.xpath("//shreddit-comment[@depth='0']"):
         if node.get("post-id") != post.get("id"):
@@ -413,8 +434,8 @@ def instagram_page(item, body, final):
     identity = detected_identity(item, next(iter(urls), final))
     videos = tree.xpath("//meta[@property='og:video' or @property='og:video:secure_url']/@content")
     if not videos or not identity.get("canonical_url"):
-        raise FetchError("Instagram page exposed no matching video payload",
-                         unavailable="login" in urlsplit(final).path)
+        block = BlockClass.LOGIN_WALL if login_url(final) else BlockClass.EXTRACTOR_ROT
+        raise FetchError("Instagram page exposed no matching video payload", block_class=block)
     titles = tree.xpath("//meta[@property='og:title']/@content")
     stream = media(videos[0])
     # og:description may contain an engagement summary. It is separate from the caption.

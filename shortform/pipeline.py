@@ -2,7 +2,7 @@
 from .core import timestamp
 from .features import analyze, probe_duration
 from .ledger import SCHEMA
-from .network import FetchError, apify_token, diagnostic
+from .network import BlockClass, FetchError, UNAVAILABLE, apify_token, diagnostic
 from .sources import Result, apify, instaloader, public_page, reddit_json, reddit_oembed, yt_dlp
 from .youtube_api import YouTubeAPI, fields
 
@@ -20,13 +20,21 @@ def fill(record, values, *, overwrite=()):
             record[key] = value
 
 
-def attempt(record, source, method):
+def attempt(record, source, method, *, track=True):
     record["extractor_path"].append(source)
+    if track:
+        record["attempt"] = (record["attempt"] or 0) + 1
     try:
-        return method(), False
+        result = method()
     except (FetchError, ValueError, TypeError, KeyError, IndexError, AttributeError, OSError) as exc:
-        record["issues"].append({"source": source, "message": diagnostic(exc)})
-        return None, getattr(exc, "unavailable", False)
+        block = getattr(exc, "block_class", BlockClass.EXTRACTOR_ROT)
+        record["issues"].append({"source": source, "message": diagnostic(exc), "block_class": block})
+        if track and (record["lane"] is None or record["block_class"] not in UNAVAILABLE):
+            record.update(lane=source, block_class=block)
+        return None
+    if track:
+        record.update(lane=source, block_class=None)
+    return result
 
 
 def local_sources(item, browser):
@@ -63,13 +71,12 @@ def should_try(platform, name, record, result, args):
 
 def collect_local(item, settings, network, args):
     record = build_record(item)
-    result, unavailable = None, False
+    result = None
     use_browser = args.browser or bool(settings["browser"]["cdp_endpoint"])
     for name, extractor in local_sources(item, use_browser):
         if not should_try(item.platform, name, record, result, args):
             continue
-        latest, blocked = attempt(record, name, lambda: extractor(item, settings, network))
-        unavailable = unavailable or blocked
+        latest = attempt(record, name, lambda: extractor(item, settings, network))
         if latest is not None:
             fill(record, latest.fields, overwrite={"canonical_url"})
             if result is None:
@@ -77,7 +84,9 @@ def collect_local(item, settings, network, args):
             else:
                 result.audio = result.audio or latest.audio
                 result.video = result.video or latest.video
-    return record, result, unavailable
+    if result is not None:
+        record["block_class"] = None
+    return record, result
 
 
 def youtube_enrichment(group, settings, network):
@@ -102,7 +111,7 @@ def youtube_enrichment(group, settings, network):
 def harvest(group, settings, network, args):
     videos, channels, api_issues = youtube_enrichment(group, settings, network)
     for item in group:
-        record, result, unavailable = collect_local(item, settings, network, args)
+        record, result = collect_local(item, settings, network, args)
         if item.platform == "youtube" and settings["auth"]["youtube_api_key"]:
             record["extractor_path"].append("youtube-data-api")
             record["issues"].extend({"source": "youtube-data-api", "message": message} for message in api_issues)
@@ -113,11 +122,11 @@ def harvest(group, settings, network, args):
                     "published_at", "views", "likes", "comments_count", "creator_followers",
                 })
                 result = result or Result({})
+                record.update(lane="youtube-data-api", block_class=None)
             elif not api_issues:
                 record["issues"].append({"source": "youtube-data-api", "message": "Public video absent from videos.list"})
         if result is None and apify_token():
-            result, blocked = attempt(record, "apify", lambda: apify(item, settings, network))
-            unavailable = unavailable or blocked
+            result = attempt(record, "apify", lambda: apify(item, settings, network))
             if result is not None:
                 fill(record, result.fields, overwrite={"canonical_url"})
         if result is not None and item.platform == "instagram" and record["duration_seconds"] is None and result.video:
@@ -125,11 +134,12 @@ def harvest(group, settings, network, args):
                 network.pace(item.platform)
                 return probe_duration(settings, result.video)
 
-            duration, _ = attempt(record, "ffprobe-duration", duration_probe)
+            duration = attempt(record, "ffprobe-duration", duration_probe, track=False)
             record["duration_seconds"] = duration
         stable_id = record["item_id"]
         record["item_key"] = f"id:{stable_id}" if stable_id else f'url:{record["canonical_url"]}'
-        record["status"] = "ok" if result is not None else "unavailable" if unavailable else "failed"
+        record["status"] = ("ok" if result is not None else
+                            "unavailable" if record["block_class"] in UNAVAILABLE else "failed")
         if result is not None and (args.transcribe or args.features or args.keep_video):
             analyze(record, result, settings, network, words=args.transcribe, features=args.features,
                     keep_video=args.keep_video)

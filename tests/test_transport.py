@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from shortform.core import config
-from shortform.network import FetchError, Network, requests
+from shortform.network import BlockClass, FetchError, Network, requests
 from shortform.sources import yt_args
 
 
@@ -69,7 +69,8 @@ class TransportTest(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(FetchError, f'HTTP {code}') as caught:
                 self.network.get(f'{self.base}/{code}', 'fetch', max_bytes=7)
             self.assertEqual(caught.exception.code, code)
-            self.assertTrue(caught.exception.unavailable)
+            self.assertEqual(caught.exception.unavailable, code == 404)
+            self.assertEqual(caught.exception.block_class, BlockClass.DEAD_CONTENT if code == 404 else BlockClass.TLS_BLOCK)
 
     def test_redirects_strip_both_credential_headers(self):
         headers = {'Authorization': 'fixture-token', 'X-Goog-Api-Key': 'fixture-key'}

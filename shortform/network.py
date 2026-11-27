@@ -6,6 +6,7 @@ import re
 import time
 from email.message import Message
 from email.utils import parsedate_to_datetime
+from enum import StrEnum
 from urllib.parse import urljoin, urlsplit
 
 import certifi
@@ -18,11 +19,71 @@ REDIRECTS = {301, 302, 303, 307, 308}
 SENSITIVE_HEADERS = {"authorization", "x-goog-api-key", "cookie", "proxy-authorization"}
 
 
+class BlockClass(StrEnum):
+    RATE_LIMITED = "rate_limited"
+    TLS_BLOCK = "tls_block"
+    JS_CHALLENGE = "js_challenge"
+    LOGIN_WALL = "login_wall"
+    GEO_BLOCK = "geo_block"
+    DEAD_CONTENT = "dead_content"
+    EXTRACTOR_ROT = "extractor_rot"
+    TRANSIENT = "transient"
+
+
+UNAVAILABLE = {BlockClass.LOGIN_WALL, BlockClass.GEO_BLOCK, BlockClass.DEAD_CONTENT}
+RETRYABLE = {BlockClass.RATE_LIMITED, BlockClass.TRANSIENT, BlockClass.TLS_BLOCK}
+
+
+def login_url(url):
+    return bool(re.search(r"/(?:login|signin|sign-in)(?:[./]|$)", urlsplit(url).path, re.I))
+
+
+def http_class(code, url="", *, headers=None, body=b"", authenticated=False, redirected=False):
+    headers = headers or {}
+    sample = body[:65536].lower()
+    if code == 429 or b"does not provide free scraping resources for agents" in sample:
+        return BlockClass.RATE_LIMITED
+    if headers.get("cf-mitigated") == "challenge" or (code in {403, 503} and any(
+        marker in sample for marker in (b"/cdn-cgi/challenge-platform/", b'id="challenge-form"',
+                                        b"prove your humanity", b"enable javascript and cookies to continue")
+    )):
+        return BlockClass.JS_CHALLENGE
+    if code == 451 or (code == 403 and any(
+        marker in sample for marker in (b"not available in your country", b"not available in your region",
+                                        b"unavailable in your country", b"geo-restricted")
+    )):
+        return BlockClass.GEO_BLOCK
+    if (redirected and login_url(url)) or (code == 403 and (login_url(url) or authenticated or
+            (urlsplit(url).hostname or "").endswith(".reddit.com") and urlsplit(url).path.endswith(".json"))):
+        return BlockClass.LOGIN_WALL
+    if code in {401, 404, 410}:
+        return BlockClass.DEAD_CONTENT
+    if code == 403:
+        return BlockClass.TLS_BLOCK
+    return BlockClass.TRANSIENT
+
+
+def transport_class(exc):
+    if isinstance(exc, requests.exceptions.Timeout):
+        return BlockClass.TRANSIENT
+    if isinstance(exc, (requests.exceptions.SSLError, ConnectionResetError)) or re.search(
+        r"(?i)\b(?:ssl|tls)\b|connection reset", str(exc)
+    ):
+        return BlockClass.TLS_BLOCK
+    return BlockClass.TRANSIENT
+
+
 class FetchError(RuntimeError):
-    def __init__(self, message, *, code=None, unavailable=False):
+    def __init__(self, message, *, code=None, block_class=None, unavailable=False):
         super().__init__(message)
         self.code = code
-        self.unavailable = unavailable
+        self.block_class = block_class or (
+            BlockClass.DEAD_CONTENT if unavailable else http_class(code)
+        )
+
+    @property
+    def unavailable(self):
+        return self.block_class in UNAVAILABLE
 
 
 def diagnostic(message):
@@ -115,18 +176,21 @@ class Network:
             except (requests.exceptions.RequestException, OSError) as exc:
                 if attempt + 1 < attempts and self.backoff(service, attempt):
                     continue
-                raise FetchError(f"Network error: {diagnostic(exc)}") from None
+                raise FetchError(f"Network error: {diagnostic(exc)}", block_class=transport_class(exc)) from None
             code = response.status_code
-            if 200 <= code < 300:
+            block = http_class(code, response.url, headers=response.headers, body=body,
+                               redirected=response.url != url,
+                               authenticated=any(key.casefold() in SENSITIVE_HEADERS for key in headers))
+            if 200 <= code < 300 and block == BlockClass.TRANSIENT:
                 content = Message()
                 if content_type := response.headers.get("Content-Type"):
                     content["Content-Type"] = content_type
                 return body, response.url, content.get_content_type()
-            if code in {408, 429, 500, 502, 503, 504}:
+            if block == BlockClass.RATE_LIMITED or code == 408 or (500 <= code < 600 and block in RETRYABLE):
                 retry_allowed = self.backoff(service, attempt, response.headers.get("Retry-After"))
                 if attempt + 1 < attempts and retry_allowed:
                     continue
-            raise FetchError(f"HTTP {code}", code=code, unavailable=code in {401, 403, 404, 410, 451})
+            raise FetchError(f"HTTP {code}", code=code, block_class=block)
 
     def json(self, url, service, **options):
         body, final, _ = self.get(url, service, **options)

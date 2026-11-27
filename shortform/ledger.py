@@ -26,7 +26,8 @@ FEATURES = {
     "audio_duration_seconds": "REAL", "silence_seconds": "REAL", "silence_ratio": "REAL",
     "speech_ratio_estimate": "REAL",
 }
-SCHEMA = REQUIRED | METADATA | FEATURES
+TRANSPORT = {"block_class": "TEXT", "lane": "TEXT", "attempt": "INTEGER", "proxy_id": "TEXT"}
+SCHEMA = REQUIRED | METADATA | FEATURES | TRANSPORT
 
 
 def json_string(value):
@@ -53,7 +54,7 @@ def migrate(conn):
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version > 2:
+        if version > 3:
             raise RuntimeError(f"Unsupported ledger schema version {version}")
         if version < 1:
             columns = ", ".join(f"{key} {value}" for key, value in (REQUIRED | METADATA).items())
@@ -65,6 +66,10 @@ def migrate(conn):
                 if key not in existing:
                     conn.execute(f"ALTER TABLE observations ADD COLUMN {key} {sql_type}")
             conn.execute("PRAGMA user_version=2")
+        if version < 3:
+            for key, sql_type in TRANSPORT.items():
+                conn.execute(f"ALTER TABLE observations ADD COLUMN {key} {sql_type}")
+            conn.execute("PRAGMA user_version=3")
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -85,6 +90,8 @@ def upsert(conn, record):
 def decoded(rows):
     for row in rows:
         record = dict(row)
+        for field in TRANSPORT:
+            record.setdefault(field, None)
         for field in JSON_FIELDS:
             if record[field] is not None:
                 record[field] = json.loads(record[field])
