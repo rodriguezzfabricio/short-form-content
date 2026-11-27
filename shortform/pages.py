@@ -1,0 +1,130 @@
+"""Public page extraction and an on-demand Playwright/CDP fetcher."""
+from contextlib import contextmanager
+import json
+from urllib.parse import urlsplit
+
+from .network import FetchError, diagnostic
+
+BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+
+
+def web_url(url):
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+        raise ValueError("Expected an HTTP(S) URL without URL credentials")
+    return url
+
+
+@contextmanager
+def browser_tab(settings, endpoint):
+    from playwright.sync_api import sync_playwright
+
+    timeout = int(settings["browser"]["timeout_seconds"] * 1000)
+    with sync_playwright() as driver:
+        if endpoint:
+            remote = driver.chromium.connect_over_cdp(endpoint, timeout=timeout)
+            page = remote.contexts[0].new_page()
+            try:
+                yield page, timeout
+            finally:
+                page.close()
+        else:
+            browser = driver.chromium.launch(executable_path=settings["bin"]["chrome"], timeout=timeout)
+            try:
+                yield browser.new_page(), timeout
+            finally:
+                browser.close()
+
+
+def browser_fetch(settings, url, endpoint=""):
+    from playwright.sync_api import Error, TimeoutError
+
+    try:
+        with browser_tab(settings, endpoint) as (page, timeout):
+            response = page.goto(web_url(url), wait_until="domcontentloaded", timeout=timeout)
+            content_type = response.headers.get("content-type", "") if response else ""
+            if "json" in content_type:
+                return response.body(), page.url, "application/json"
+            challenge = (
+                'form#challenge-form, #challenge-running, script[src*="/cdn-cgi/challenge-platform/"]'
+            )
+            if (response and response.headers.get("cf-mitigated") == "challenge") or page.locator(challenge).count():
+                try:
+                    page.wait_for_function(
+                        "selector => !document.querySelector(selector) && document.readyState !== 'loading'",
+                        arg=challenge, timeout=timeout,
+                    )
+                except TimeoutError:
+                    raise FetchError("Browser verification remained active", unavailable=True) from None
+            elif response and response.status >= 400:
+                raise FetchError(f"Browser HTTP {response.status}", code=response.status,
+                                 unavailable=response.status in {401, 403, 404, 410, 451})
+            if urlsplit(url).hostname in {"www.reddit.com", "reddit.com"}:
+                try:
+                    page.locator("shreddit-post").first.wait_for(state="attached", timeout=min(6000, timeout))
+                except TimeoutError:
+                    pass
+            return page.content().encode(), page.url, "text/html"
+    except Error as exc:
+        raise FetchError(f"Playwright: {diagnostic(str(exc).splitlines()[0])}") from None
+
+
+def page_data(network, settings, url, *, service="fetch", browser=False, endpoint=""):
+    web_url(url)
+    if browser or endpoint:
+        attempts = settings["retry"]["attempts"]
+        for attempt in range(attempts):
+            network.pace(service)
+            try:
+                return browser_fetch(settings, url, endpoint)
+            except FetchError as exc:
+                if exc.code not in {429, 500, 502, 503, 504}:
+                    raise
+                network.backoff(service, attempt)
+                if attempt + 1 == attempts:
+                    raise
+    return network.get(url, service, headers={"User-Agent": BROWSER_UA})
+
+
+def cleaned_page(network, settings, url, *, browser=False, endpoint=""):
+    service = "reddit" if (urlsplit(url).hostname or "").split(".")[-2:] == ["reddit", "com"] else "fetch"
+    body, final, content_type = page_data(network, settings, url, service=service, browser=browser, endpoint=endpoint)
+    if content_type == "application/json":
+        json.loads(body)
+        return body.decode().rstrip()
+    from trafilatura import extract
+
+    markdown = extract(body, url=final, output_format="markdown", include_links=True, include_tables=True)
+    if not markdown:
+        raise FetchError("No article text found on the returned page")
+    return markdown
+
+
+def html_tree(body):
+    from lxml import html
+
+    try:
+        return html.fromstring(body)
+    except (ValueError, TypeError) as exc:
+        raise FetchError(f"Invalid HTML: {diagnostic(exc)}") from None
+
+
+def assigned_json(body, marker):
+    text = body.decode("utf-8", errors="replace")
+    start = text.find(marker)
+    if start >= 0:
+        try:
+            return json.JSONDecoder().raw_decode(text[start + len(marker):].lstrip())[0]
+        except ValueError:
+            pass
+    return {}
+
+
+def script_json(tree, script_id):
+    scripts = tree.xpath("//script[@id=$id]/text()", id=script_id)
+    if scripts:
+        try:
+            return json.loads(scripts[0])
+        except ValueError:
+            pass
+    return {}

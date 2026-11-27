@@ -1,0 +1,67 @@
+database = "ledger.sqlite3"
+http_timeout = 18
+extract_timeout = 65
+
+[bin]
+yt_dlp = "/opt/homebrew/bin/yt-dlp"
+deno = "/opt/homebrew/bin/deno"
+ffmpeg = "/opt/homebrew/bin/ffmpeg"
+ffprobe = "/opt/homebrew/bin/ffprobe"
+instaloader_python = "~/.local/pipx/venvs/instaloader/bin/python"
+chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+[auth]
+youtube_api_key = ""
+reddit_access_token = ""
+reddit_user_agent = "macos:local-shortform-research:1.0"
+cookie_jar = ""
+instagram_username = ""
+instagram_session = ""
+
+[rate_seconds]
+youtube = 2
+youtube_api = 0.25
+tiktok = 3
+instagram = 4
+reddit = 6
+apify = 4
+fetch = 2
+
+[retry]
+attempts = 3
+base_seconds = 2
+max_seconds = 60
+
+[browser]
+cdp_endpoint = ""
+timeout_seconds = 25
+
+[media]
+timeout_seconds = 120
+max_duration_seconds = 300
+scene_fps = 25
+scene_threshold = 27.0
+silence_db = -35
+silence_min_seconds = 0.25
+whisper_model = "tiny"
+whisper_threads = 4
+retained_dir = "media"
+
+[reddit]
+comment_limit = 100
+
+[apify.youtube]
+actor = "streamers/youtube-scraper"
+input = { startUrls = [{ url = "{url}" }], maxResults = 1, maxResultsShorts = 1 }
+
+[apify.tiktok]
+actor = "clockworks/tiktok-scraper"
+input = { postURLs = ["{url}"], resultsPerPage = 1 }
+
+[apify.instagram]
+actor = "apify/instagram-scraper"
+input = { directUrls = ["{url}"], resultsType = "posts", resultsLimit = 1 }
+
+[apify.reddit]
+actor = "trudax/reddit-scraper"
+input = { startUrls = [{ url = "{url}" }], maxItems = 1, maxPostCount = 1 }

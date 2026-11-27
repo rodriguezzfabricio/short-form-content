@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PATH="/opt/homebrew/bin:$PATH"
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+export HF_HUB_DISABLE_TELEMETRY=1
+export HF_HUB_DISABLE_PROGRESS_BARS=1
+export DO_NOT_TRACK=1
+exec "${SHORTFORM_PYTHON:-$root/.venv/bin/python}" -m shortform "$@"

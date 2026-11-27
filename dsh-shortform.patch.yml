@@ -1,0 +1,12 @@
+# Apply after the modsearch and Playwright bundle layers.
+- id: web
+  config:
+    searchProvider: modsearch
+    fetchProvider: playwright
+
+- id: web-fetch-playwright
+  config:
+    backend: local
+    playwrightPath: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+    maxConcurrency: 1
+    challengeHttpFallback: false

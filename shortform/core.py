@@ -1,0 +1,135 @@
+"""Configuration, URL identity, and nullable field normalization."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+import math
+import re
+import tomllib
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def config(path=None):
+    with (ROOT / "config.toml").open("rb") as stream:
+        settings = tomllib.load(stream)
+    override = Path(path or ROOT / "config.local.toml").expanduser().resolve()
+    if path or override.is_file():
+        with override.open("rb") as stream:
+            merge(settings, tomllib.load(stream))
+    for key, value in settings["bin"].items():
+        settings["bin"][key] = str(Path(value).expanduser())
+    for key in ("cookie_jar", "instagram_session"):
+        if settings["auth"][key]:
+            settings["auth"][key] = str((override.parent / Path(settings["auth"][key]).expanduser()).resolve())
+    settings["database"] = ROOT / Path(settings["database"]).expanduser()
+    settings["media"]["retained_dir"] = ROOT / Path(settings["media"]["retained_dir"]).expanduser()
+    return settings
+
+
+def merge(target, overrides):
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            merge(target[key], value)
+        else:
+            target[key] = value
+
+
+@dataclass(frozen=True)
+class Item:
+    platform: str
+    item_id: str | None
+    url: str
+    source_url: str
+
+
+def identify(url):
+    url = url.strip()
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = unquote(parsed.path).rstrip("/")
+    if parsed.scheme not in {"http", "https"} or parsed.username or not host:
+        raise ValueError("Expected an HTTP(S) item URL")
+    if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}:
+        video = re.fullmatch(r"/(?:shorts/|live/|embed/)?([\w-]{11})", path, re.ASCII)
+        value = (video[1] if video else None) if path != "/watch" else parse_qs(parsed.query).get("v", [""])[0]
+        if value and re.fullmatch(r"[\w-]{11}", value, re.ASCII):
+            canonical = f"https://www.youtube.com/{'shorts/' if path.startswith('/shorts/') else 'watch?v='}{value}"
+            return Item("youtube", value, canonical, url)
+    elif host == "tiktok.com" or host.endswith(".tiktok.com") or host in {"tiktokv.com", "www.tiktokv.com"}:
+        match = re.fullmatch(r"/(?:@([\w.-]*)|share)/(video|photo)/(\d+)", path)
+        if match:
+            handle = f"@{match[1]}" if match[1] else "share"
+            return Item("tiktok", match[3], f"https://www.tiktok.com/{handle}/{match[2]}/{match[3]}", url)
+        if (host in {"vm.tiktok.com", "vt.tiktok.com"} or path.startswith("/t/")) and path:
+            return Item("tiktok", None, urlunsplit(("https", host, parsed.path, "", "")), url)
+    elif host in {"instagram.com", "www.instagram.com", "m.instagram.com"}:
+        match = re.fullmatch(r"/(?:[\w.]+/)?(reels?|p|tv)/([\w-]+)(?:/embed)?", path, re.ASCII)
+        if match:
+            kind = "reel" if match[1].startswith("reel") else match[1]
+            return Item("instagram", match[2], f"https://www.instagram.com/{kind}/{match[2]}/", url)
+        if re.fullmatch(r"/share/(?:reel/|p/)?[\w-]+", path, re.ASCII):
+            return Item("instagram", None, urlunsplit(("https", "www.instagram.com", parsed.path, "", "")), url)
+    elif host == "reddit.com" or host.endswith(".reddit.com") or host == "redd.it":
+        path = path.removesuffix(".json")
+        match = re.search(r"(?:^|/)comments/([a-zA-Z0-9]+)(?:/([^/]+))?", path)
+        if match:
+            root = path[:match.start()].rstrip("/")
+            slug = f"/{match[2]}" if match[2] else ""
+            value = match[1].lower()
+            return Item("reddit", value, f"https://www.reddit.com{root}/comments/{value}{slug}/", url)
+        if host == "redd.it" and re.fullmatch(r"/[\da-z]+", path):
+            return Item("reddit", path[1:], f"https://www.reddit.com/comments{path}/", url)
+        if re.fullmatch(r"/r/[\w]+/s/[\w-]+", path):
+            return Item("reddit", None, f"https://www.reddit.com{path}", url)
+    raise ValueError("Expected a YouTube, TikTok, Instagram, or Reddit item URL")
+
+
+def timestamp(value=None, *, now=False):
+    try:
+        if now:
+            dt = datetime.now(timezone.utc)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            dt = datetime.fromtimestamp(value, timezone.utc)
+        elif isinstance(value, str) and "T" in value:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return None
+        else:
+            return None
+        return dt.astimezone(timezone.utc).isoformat(timespec="microseconds" if now else "auto").replace("+00:00", "Z")
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def number(value, *, integer=False):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        if integer and isinstance(value, (str, int)):
+            result = int(value)
+        else:
+            result = float(value)
+            if not math.isfinite(result) or (integer and not result.is_integer()):
+                return None
+            result = int(result) if integer else result
+        return result if result >= 0 and (not integer or result <= 2**63 - 1) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def string(value):
+    return value if isinstance(value, str) else None
+
+
+def hashtags(caption, tags=None):
+    if tags is None and caption is None:
+        return None
+    values = [tag.lstrip("#").casefold() for tag in (tags or []) if isinstance(tag, str)]
+    values.extend(tag.casefold() for tag in re.findall(r"(?<![\w#])#(\w+)", caption or ""))
+    return list(dict.fromkeys(tag for tag in values if tag))
+
+
+COUNTS = ("views", "likes", "comments_count", "shares", "saves", "creator_followers")
+TEXT = ("title", "caption", "sound_name", "creator_handle", "subreddit")
+JSON_FIELDS = ("hashtags", "transcript_words", "scene_timestamps", "reddit_comments", "extractor_path", "issues")

@@ -1,0 +1,146 @@
+"""Bash-friendly short-form research commands."""
+import argparse
+from contextlib import nullcontext
+import json
+from itertools import islice
+from pathlib import Path
+import sqlite3
+import sys
+
+from .core import config, identify
+from .ledger import aggregates, connect, json_string, latest, time_series, upsert
+from .network import FetchError, Network, diagnostic
+from .pages import cleaned_page
+from .pipeline import harvest
+from .sources import subreddit_about
+from .youtube_api import YouTubeAPI
+
+PLATFORMS = ("youtube", "tiktok", "instagram", "reddit")
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog="sf")
+    parser.add_argument("--config", help="TOML overrides (default config.local.toml if present)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    collect = commands.add_parser("harvest", help="Harvest one item or a batch as JSON Lines")
+    source = collect.add_mutually_exclusive_group(required=True)
+    source.add_argument("url", nargs="?")
+    source.add_argument("--batch", metavar="FILE", help="TXT or JSONL file of URLs")
+    collect.add_argument("--dry-run", action="store_true", help="Print records without opening SQLite")
+    collect.add_argument("--transcribe", action="store_true", help="Extract word timings with Whisper")
+    collect.add_argument("--features", action="store_true", help="Measure cuts, integrated LUFS, and silence")
+    collect.add_argument("--keep-video", action="store_true", help="Save media only when explicitly requested")
+    collect.add_argument("--browser", action="store_true", help="Allow local Chrome/CDP page fallback")
+    read = commands.add_parser("query", help="Read the SQLite ledger as JSON Lines")
+    queries = read.add_subparsers(dest="query", required=True)
+    recent = queries.add_parser("latest")
+    recent.add_argument("--platform", choices=PLATFORMS)
+    history = queries.add_parser("series")
+    history.add_argument("platform", choices=PLATFORMS)
+    history.add_argument("item_id")
+    niche = queries.add_parser("aggregate")
+    niche.add_argument("by", choices=("hashtag", "creator"))
+    pages = commands.add_parser("fetch", help="Clean a page to Markdown, or pass through JSON")
+    pages.add_argument("url")
+    browser = pages.add_mutually_exclusive_group()
+    browser.add_argument("--browser", action="store_true", help="Render a page with local Chrome")
+    browser.add_argument("--cdp", help="Use a running, user-controlled Chrome/CDP endpoint")
+    about = commands.add_parser("reddit-about", help="Fetch Reddit subreddit metadata")
+    about.add_argument("subreddit")
+    listing = commands.add_parser("youtube-uploads", help="List channel uploads via the optional official API")
+    listing.add_argument("channel")
+    listing.add_argument("--limit", type=int, default=50)
+    return parser.parse_args()
+
+
+def input_items(args):
+    if args.url:
+        yield identify(args.url)
+        return
+    path = Path(args.batch).expanduser()
+    jsonl = path.suffix.casefold() == ".jsonl"
+    with path.open(encoding="utf-8-sig") as stream:
+        for line_number, text in enumerate(stream, 1):
+            text = text.strip()
+            if not text or (not jsonl and text.startswith("#")):
+                continue
+            try:
+                value = json.loads(text) if jsonl else text
+                url = value.get("url") if isinstance(value, dict) else value
+                if not isinstance(url, str):
+                    raise ValueError("Expected a URL string or an object with a URL")
+                yield identify(url)
+            except (ValueError, TypeError) as exc:
+                yield f"{path}:{line_number}: {exc}"
+
+
+def do_harvest(args, settings, network):
+    if args.dry_run and args.keep_video:
+        raise ValueError("--dry-run cannot be combined with --keep-video")
+    items = iter(input_items(args))
+    code = 0
+    context = nullcontext() if args.dry_run else connect(settings["database"], writable=True)
+    with context as conn:
+        size = 50 if settings["auth"]["youtube_api_key"] else 1
+        while group := list(islice(items, size)):
+            valid = []
+            for item in group:
+                if isinstance(item, str):
+                    print(item, file=sys.stderr)
+                    code = 1
+                else:
+                    valid.append(item)
+            for record in harvest(valid, settings, network, args):
+                if conn is not None:
+                    upsert(conn, record)
+                print(json_string(record), flush=True)
+                if record["status"] != "ok" or collect_failed_features(record, args):
+                    code = 1
+    return code
+
+
+def collect_failed_features(record, args):
+    sources = {issue["source"] for issue in record["issues"]}
+    if args.transcribe and record["transcript_words"] is None:
+        return True
+    if args.features and (record["scene_timestamps"] is None or record["silence_ratio"] is None):
+        return True
+    return args.keep_video and "retain-video" in sources
+
+
+def main():
+    args = arguments()
+    try:
+        settings = config(args.config)
+        if args.command == "query":
+            with connect(settings["database"]) as conn:
+                if args.query == "latest":
+                    rows = latest(conn, args.platform)
+                elif args.query == "series":
+                    rows = time_series(conn, args.platform, args.item_id)
+                else:
+                    rows = aggregates(conn, args.by)
+                for row in rows:
+                    print(json_string(row))
+            return 0
+        network = Network(settings)
+        if args.command == "harvest":
+            return do_harvest(args, settings, network)
+        if args.command == "fetch":
+            endpoint = args.cdp or ("" if args.browser else settings["browser"]["cdp_endpoint"])
+            print(cleaned_page(network, settings, args.url, browser=args.browser, endpoint=endpoint))
+        elif args.command == "reddit-about":
+            print(json_string(subreddit_about(args.subreddit, settings, network)))
+        elif args.command == "youtube-uploads":
+            if args.limit < 1:
+                raise ValueError("--limit must be positive")
+            for url in YouTubeAPI(settings, network).uploads(args.channel, args.limit):
+                print(url)
+        return 0
+    except (FetchError, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        print(f"sf: {diagnostic(exc)}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

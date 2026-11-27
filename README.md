@@ -1,0 +1,109 @@
+# Short-form content research
+
+`./sf harvest URL` collects public item metadata and appends a timestamped sample to the WAL-mode SQLite ledger at `ledger.sqlite3`. It supports YouTube Shorts, TikTok videos, Instagram Reels, and Reddit posts. Every recognized item yields a JSON record. The pipeline records `unavailable` for an access restriction or confirmed missing item and `failed` for other extraction failures.
+
+## Setup on an Apple Silicon Mac
+
+1. Install the tools and put Homebrew ahead of Anaconda in your shell.
+
+   ```bash
+   HOMEBREW_NO_ANALYTICS=1 brew install yt-dlp ffmpeg deno
+   export PATH="/opt/homebrew/bin:$PATH"
+   pipx install --python "$(command -v python3.12)" instaloader
+   /opt/homebrew/bin/yt-dlp --version
+   ```
+
+   The configured yt-dlp minimum is **2026.10.26**. This machine uses Homebrew's **2026.11.23** at `/opt/homebrew/bin/yt-dlp`. The launcher and `config.toml` both select Homebrew explicitly. FFmpeg supplies `ffprobe` too. yt-dlp uses the configured Deno executable for JavaScript challenges.
+
+2. Create the project environment with Python 3.12.
+
+   ```bash
+   python3.12 -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   ```
+
+   The first transcript downloads the public faster-whisper tiny weights into the local Hugging Face cache. Audio inference uses CPU INT8 with four threads by default. The launcher disables Hugging Face telemetry. NumPy, SciPy, and scikit-learn are installed for the next analysis stage.
+
+3. Add optional settings to `config.local.toml`. The file is ignored by Git. `./sf --config /path/to/overrides.toml …` selects a different override file. Relative credential paths resolve against the override file, while relative database and media paths resolve against this project.
+
+   ```toml
+   [auth]
+   youtube_api_key = ""
+   reddit_access_token = ""
+   cookie_jar = ""
+   instagram_username = ""
+   instagram_session = ""
+   ```
+
+## Harvest and query
+
+```bash
+./sf harvest 'https://www.youtube.com/shorts/IW8j1nNe5xk' --transcribe --features
+./sf harvest --batch urls.txt
+./sf harvest --batch urls.jsonl --dry-run
+./sf query latest --platform youtube
+./sf query series youtube W0D8InBUi1E
+./sf query aggregate hashtag
+./sf query aggregate creator
+```
+
+A TXT file takes one URL per line. Blank lines and lines starting with `#` are ignored. A JSONL file takes one URL string or one object such as `{"url":"https://www.instagram.com/reel/Chunk8-jurw/"}` per line. Blank lines are allowed. Invalid lines report their line number and the remaining items still run. Exit 0 indicates success, 1 indicates at least one failed or unavailable item, invalid batch line, or requested feature that could not run, and 2 indicates a command or configuration error. SQLite and JSON Lines preserve successful samples from a mixed batch. Dry run leaves the ledger unopened.
+
+`--transcribe` decodes a temporary 16 kHz mono WAV and emits language, transcript text, and per-word seconds. `--features` measures integrated EBU R128 LUFS with FFmpeg, derives silence from `silencedetect` and ffprobe duration, and sends video frames directly from FFmpeg to PySceneDetect. The silence threshold is −35 dB for 0.25 seconds by default. The speech ratio is the non-silent fraction, which includes music and background sound. Cut positions are measured on the configurable 25 fps grid. The media cap defaults to 300 seconds. Audio is removed at the end of each item and video frames are processed in memory. `--keep-video` explicitly saves a remuxed MKV in `media/`.
+
+## Sources and credentials
+
+| Platform | Local extraction order and optional enrichment |
+| --- | --- |
+| YouTube | yt-dlp, then public watch-page metadata if needed. With a key, `videos.list` and `channels.list` batch up to 50 IDs for official metrics. |
+| TikTok | yt-dlp, then public embedded page JSON for gaps, including follower counts. The public page can also be rendered with `--browser`. |
+| Instagram | yt-dlp, then Instaloader for missing Reel fields or failed extraction, then optionally rendered-page metadata. ffprobe supplies duration if metadata has a usable media stream without duration. |
+| Reddit | Public permalink `/.json`, then yt-dlp, then optionally the rendered post page, then Reddit's public oEmbed. oEmbed exposes a verified permalink, title, author, and subreddit. |
+
+After local extractors and optional official YouTube enrichment fail to produce a record, the pipeline can run the configured Apify actor if `APIFY_TOKEN` exists. Actor inputs are in `config.toml`. Requests target one item. A POST is submitted once to avoid paying for duplicate actor runs. Free use depends on the Apify account's available credit. Actor responses are matched to the requested permalink or ID.
+
+The extractor uses sequential requests and per-service minimum intervals. Reddit uses six seconds between requests in an invocation, including retries and oEmbed. HTTP 429 and transient server errors use exponential backoff and honor `Retry-After`. Run one harvest process at a time for consistent pacing. Browser mode can generate multiple subresource requests per navigation.
+
+- **YouTube.** In Google Cloud Console, enable YouTube Data API v3 and create an API key restricted to that API. Put it in `auth.youtube_api_key`. With that slot blank, yt-dlp supplies the available fields. `./sf youtube-uploads @jameshoffmann --limit 25` prints the latest channel upload URLs. The uploads playlist can contain both Shorts and long-form video. [Google YouTube Data API setup](https://developers.google.com/youtube/v3/getting-started)
+- **Reddit.** `./sf reddit-about videos` uses `/r/videos/about.json`. For authorized API access, set a Reddit OAuth bearer token and a descriptive user agent in `[auth]`. A permalink listing contains top-level comments when Reddit exposes them. The parser keeps up to the configured listing limit, caps each body at 2,000 characters, and flags each truncated body. Replies, placeholders, and removed/deleted bodies are excluded. Reddit score has its own signed column. [Reddit API reference](https://www.reddit.com/dev/api/)
+- **Instagram.** For a trusted Instaloader session, run `instaloader --login YOUR_HANDLE --sessionfile /absolute/path/instagram.session` interactively. Set `auth.instagram_username` and `auth.instagram_session`. Alternatively, set `auth.cookie_jar` to a Netscape-format cookie file exported from a browser session you control. yt-dlp uses that jar, and Instaloader imports only Instagram cookies when it has an Instagram session cookie in the jar. Keep session and cookie files private with permissions such as `chmod 600`. [Instaloader login and session options](https://instaloader.github.io/cli-options.html)
+- **TikTok.** yt-dlp is the primary extractor. The newest published pyktok repository commit visible during setup was from October 2025. The pinned Homebrew yt-dlp version handled live TikTok metadata including shares and saves, and the public page parser recovered the follower count for the validation item. [pyktok history](https://github.com/dfreelon/pyktok/commits/) · [yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23)
+
+## DSH and modsearch
+
+Use modsearch `web_search` and `read_page` to scout trends and niches, then pass the discovered item URLs to `sf harvest`. The Playwright provider gives DSH a separate browser-backed `web_fetch` fallback. The included overlay pins both providers because their bundle patches each replace the same DSH `web` config entry. [modsearch](https://github.com/liustack/modsearch) · [DSH Playwright provider](https://github.com/chendefine/dsh-web-fetch-playwright)
+
+Both plugins are installed and configured on this machine in `shortform-web`. Start it with `dsh --profile shortform-web`. To recreate that profile on another machine:
+
+```bash
+dsh --profile shortform-web --from-default-profile web --dump-config >/dev/null
+dsh plugin --profile shortform-web add @liustack/modsearch@5.10.17 dsh-web-fetch-playwright@0.2.23
+dsh --profile shortform-web --patch "$PWD/dsh-shortform.patch.yml" --no-open
+```
+
+The overlay expects Google Chrome in `/Applications`. To use an existing browser session, select the plugin's Remote CDP backend in DSH and configure the endpoint of a dedicated Chrome profile that you run with remote debugging on loopback. Its context can retain authorized sign-ins. Chrome may prompt for a challenge. The plugins and scripts report an unresolved verification prompt as an access boundary.
+
+Local commands also work independently of a DSH session.
+
+```bash
+./sf fetch 'https://developers.google.com/youtube/v3/docs/videos/list'
+./sf fetch 'https://news.ycombinator.com/' --browser
+./sf fetch 'https://www.instagram.com/reel/Chunk8-jurw/' --cdp http://127.0.0.1:9222
+./sf harvest 'https://www.instagram.com/reel/Chunk8-jurw/' --browser --dry-run
+```
+
+`fetch` cleans article HTML to Markdown with trafilatura and passes through JSON responses, including Reddit JSON when accessible. The default is a lightweight HTTP request. `--browser` starts and closes a local Chrome instance. `--cdp` uses a fresh tab in the browser context you provide and closes that tab afterward. Set `[browser].cdp_endpoint` in the override file to use the same endpoint for harvest fallback. An existing endpoint can retain its logged-in state.
+
+## Ledger and schema
+
+`observations` is the only application table. `PRAGMA user_version` tracks migrations, which add fields with `ALTER TABLE`. The primary key is `(platform, item_key, sampled_at)`. A retry with the same key and timestamp upserts the same row. A new harvest has a new UTC timestamp and adds a sample. A share link that never resolves uses its URL as the item key and has a null item ID.
+
+| Group | Columns |
+| --- | --- |
+| Identity and provenance, required | `platform`, `item_key`, `canonical_url`, `source_url`, `sampled_at`, `status`, `extractor_path`, `issues` |
+| Item metadata, nullable | `item_id`, `published_at`, `title`, `caption`, `hashtags`, `duration_seconds`, `sound_name`, `creator_handle`, `creator_followers` |
+| Engagement, nullable | `views`, `likes`, `comments_count`, `shares`, `saves` |
+| Reddit, nullable | `subreddit`, `reddit_score`, `reddit_comments` |
+| Media, nullable | `transcript`, `transcript_words`, `transcript_language`, `scene_timestamps`, `cuts_per_minute`, `loudness_lufs`, `audio_duration_seconds`, `silence_seconds`, `silence_ratio`, `speech_ratio_estimate` |
+
+Timestamp fields are UTC ISO-8601. A date-only publication source produces a null timestamp. An empty list represents an observed empty collection and null represents missing data. JSON columns are stored as SQLite JSON text and decoded by the Python helpers. Counts are from the source shown in `extractor_path`, and like and view definitions can vary by platform. For the numeric input to downstream modeling, run `.venv/bin/python example_loader.py`. `shortform/ledger.py` also provides latest, time series, and latest-per-item aggregates by creator or hashtag.
