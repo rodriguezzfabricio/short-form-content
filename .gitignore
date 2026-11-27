@@ -6,3 +6,4 @@ config.local.toml
 cookies*.txt
 *.session
 media/
+.DS_Store

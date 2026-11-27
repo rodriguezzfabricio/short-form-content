@@ -1,4 +1,5 @@
 certifi>=2025
+curl_cffi>=0.17,<1
 faster-whisper>=1.2,<2
 scenedetect>=0.7,<0.8
 numpy>=2,<3

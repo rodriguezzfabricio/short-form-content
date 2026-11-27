@@ -8,15 +8,20 @@ import tomllib
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent
+IMPERSONATIONS = ("chrome", "safari", "firefox")
 
 
 def config(path=None):
     with (ROOT / "config.toml").open("rb") as stream:
         settings = tomllib.load(stream)
+    settings.setdefault("net", {}).setdefault("impersonate", list(IMPERSONATIONS))
     override = Path(path or ROOT / "config.local.toml").expanduser().resolve()
     if path or override.is_file():
         with override.open("rb") as stream:
             merge(settings, tomllib.load(stream))
+    profiles = settings["net"]["impersonate"]
+    if not isinstance(profiles, list) or not profiles or any(p not in IMPERSONATIONS for p in profiles):
+        raise ValueError("net.impersonate must list chrome, safari, or firefox")
     for key, value in settings["bin"].items():
         settings["bin"][key] = str(Path(value).expanduser())
     for key in ("cookie_jar", "instagram_session"):

@@ -5,9 +5,6 @@ from urllib.parse import urlsplit
 
 from .network import FetchError, diagnostic
 
-BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
-
-
 def web_url(url):
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
@@ -83,7 +80,7 @@ def page_data(network, settings, url, *, service="fetch", browser=False, endpoin
                 network.backoff(service, attempt)
                 if attempt + 1 == attempts:
                     raise
-    return network.get(url, service, headers={"User-Agent": BROWSER_UA})
+    return network.get(url, service)
 
 
 def cleaned_page(network, settings, url, *, browser=False, endpoint=""):

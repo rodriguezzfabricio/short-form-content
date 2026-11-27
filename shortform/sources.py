@@ -65,6 +65,7 @@ def yt_args(settings, platform):
     auth = settings["auth"]
     args = [
         settings["bin"]["yt_dlp"], "--ignore-config", "--no-playlist", "--no-cache-dir",
+        "--impersonate", "chrome",
         "--js-runtimes", f'deno:{settings["bin"]["deno"]}', "--socket-timeout", str(settings["http_timeout"]),
         "--retries", "1", "--extractor-retries", "1", "--retry-sleep", "http:exp=2:10",
         "--retry-sleep", "extractor:exp=2:10",

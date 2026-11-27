@@ -1,14 +1,21 @@
 """Bounded HTTP requests and per-service retry pacing."""
 import json
 import os
+import random
 import re
-import ssl
 import time
+from email.message import Message
 from email.utils import parsedate_to_datetime
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlsplit
 
 import certifi
+from curl_cffi import requests
+from curl_cffi.curl import CURL_WRITEFUNC_ERROR
+
+from .core import IMPERSONATIONS
+
+REDIRECTS = {301, 302, 303, 307, 308}
+SENSITIVE_HEADERS = {"authorization", "x-goog-api-key", "cookie", "proxy-authorization"}
 
 
 class FetchError(RuntimeError):
@@ -27,7 +34,48 @@ class Network:
     def __init__(self, settings):
         self.settings = settings
         self.next_start = {}
-        self.ssl = ssl.create_default_context(cafile=certifi.where())
+        self.profiles = settings.get("net", {}).get("impersonate", IMPERSONATIONS)
+        self.random = random.Random(settings.get("net", {}).get("seed"))
+
+    def request(self, url, headers, data, timeout, max_bytes):
+        profile = self.random.choice(self.profiles)
+        deadline = time.monotonic() + timeout
+        for hop in range(11):
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+                raise FetchError("Expected an HTTP(S) URL without URL credentials")
+            body = bytearray()
+
+            def receive(chunk):
+                body.extend(chunk[:max_bytes + 1 - len(body)])
+                return CURL_WRITEFUNC_ERROR if len(body) > max_bytes else len(chunk)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.exceptions.Timeout("Redirect deadline exceeded")
+            try:
+                response = requests.request(
+                    "GET" if data is None else "POST", url, headers=headers, data=data,
+                    content_callback=receive, impersonate=profile, allow_redirects=False,
+                    timeout=remaining, verify=certifi.where(),
+                )
+            except requests.exceptions.RequestException as exc:
+                if len(body) <= max_bytes or exc.response is None:
+                    raise
+                response = exc.response
+            code = response.status_code
+            location = response.headers.get("Location")
+            if code in REDIRECTS and location and (data is None or code in {301, 302, 303}):
+                if hop == 10:
+                    raise FetchError("Too many HTTP redirects", code=code)
+                url = urljoin(url, location)
+                headers = {key: value for key, value in headers.items()
+                           if key.casefold() not in SENSITIVE_HEADERS | {"content-type", "content-length", "host"}}
+                data = None
+                continue
+            if 200 <= code < 300 and len(body) > max_bytes:
+                raise FetchError("Response exceeded the byte limit")
+            return bytes(body), response
 
     def pace(self, service):
         now = time.monotonic()
@@ -53,36 +101,32 @@ class Network:
         return delay <= rules["max_seconds"]
 
     def get(self, url, service, *, headers=None, payload=None, timeout=None, max_bytes=8_000_000):
-        headers = {"User-Agent": self.settings["auth"]["reddit_user_agent"], **(headers or {})}
+        headers = dict(headers or {})
+        if urlsplit(url).hostname == "oauth.reddit.com":
+            headers.setdefault("User-Agent", self.settings["auth"]["reddit_user_agent"])
         if payload is not None:
             headers["Content-Type"] = "application/json"
-        sensitive = {key: headers.pop(key) for key in tuple(headers)
-                     if key.casefold() in {"authorization", "x-goog-api-key"}}
-        request = Request(url, data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
-        for key, value in sensitive.items():
-            request.add_unredirected_header(key, value)
+        data = json.dumps(payload).encode() if payload is not None else None
         attempts = self.settings["retry"]["attempts"] if payload is None else 1
         for attempt in range(attempts):
             self.pace(service)
             try:
-                with urlopen(request, timeout=timeout or self.settings["http_timeout"], context=self.ssl) as response:
-                    body = response.read(max_bytes + 1)
-                    if len(body) > max_bytes:
-                        raise FetchError("Response exceeded the byte limit")
-                    return body, response.geturl(), response.headers.get_content_type()
-            except HTTPError as exc:
-                retryable = exc.code in {408, 429, 500, 502, 503, 504}
-                retry_after = exc.headers.get("Retry-After")
-                exc.close()
-                if retryable:
-                    retry_allowed = self.backoff(service, attempt, retry_after)
-                    if attempt + 1 < attempts and retry_allowed:
-                        continue
-                raise FetchError(f"HTTP {exc.code}", code=exc.code, unavailable=exc.code in {401, 403, 404, 410, 451}) from None
-            except (URLError, TimeoutError, OSError) as exc:
+                body, response = self.request(url, headers, data, timeout or self.settings["http_timeout"], max_bytes)
+            except (requests.exceptions.RequestException, OSError) as exc:
                 if attempt + 1 < attempts and self.backoff(service, attempt):
                     continue
-                raise FetchError(f"Network error: {diagnostic(exc.reason if isinstance(exc, URLError) else exc)}") from None
+                raise FetchError(f"Network error: {diagnostic(exc)}") from None
+            code = response.status_code
+            if 200 <= code < 300:
+                content = Message()
+                if content_type := response.headers.get("Content-Type"):
+                    content["Content-Type"] = content_type
+                return body, response.url, content.get_content_type()
+            if code in {408, 429, 500, 502, 503, 504}:
+                retry_allowed = self.backoff(service, attempt, response.headers.get("Retry-After"))
+                if attempt + 1 < attempts and retry_allowed:
+                    continue
+            raise FetchError(f"HTTP {code}", code=code, unavailable=code in {401, 403, 404, 410, 451})
 
     def json(self, url, service, **options):
         body, final, _ = self.get(url, service, **options)
